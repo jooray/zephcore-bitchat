@@ -14,7 +14,7 @@
 #include <zephyr/sys/reboot.h>
 #include <ZephyrSensorManager.h>
 #include <math.h>
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 #include <adapters/ble/ZephyrBLE.h>
 #endif
 #if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
@@ -2134,7 +2134,7 @@ bool CompanionMesh::handleCmdSetAdvertName(const uint8_t *data, size_t len)
 		memcpy(prefs.node_name, &data[1], nlen);
 		prefs.node_name[nlen] = '\0';
 		_store->savePrefs(prefs);
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 		/* Push the new name to BLE so scanners see it without a reboot. */
 		zephcore_ble_update_name(prefs.node_name);
 #endif
@@ -2430,7 +2430,7 @@ bool CompanionMesh::handleCmdSyncNextMessage(const uint8_t *data, size_t len)
 		/* Initial sync is done — safe to apply deferred
 		 * connection parameters now without disrupting
 		 * channel/contact/message throughput. */
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 		zephcore_ble_conn_params_ready();
 #endif
 

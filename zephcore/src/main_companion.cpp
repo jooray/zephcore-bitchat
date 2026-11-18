@@ -63,6 +63,10 @@ LOG_MODULE_REGISTER(zephcore_main, CONFIG_ZEPHCORE_MAIN_LOG_LEVEL);
 #include <src/RadioIncludes.h>
 #ifdef ZEPHCORE_LORA
 #include <app/CompanionMesh.h>
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+#include <app/CompanionBitchat.h>
+#include <BitchatBLE.h>
+#endif
 #include <helpers/CommonCLI.h>
 #include <helpers/pm_sleep_guard.h>
 #include <helpers/StatsFormatHelper.h>
@@ -102,16 +106,22 @@ extern "C" void bt_ctlr_assert_handle(char *file, uint32_t line)
 #define MESH_EVENT_CONTACT_ITER  BIT(MESH_EVENT_ROLE_BASE + 3)  /* Continue contact-dump iteration on main thread */
 #define MESH_EVENT_LINK          BIT(MESH_EVENT_ROLE_BASE + 4)  /* A transport connected or disconnected */
 #define MESH_EVENT_PERSIST       BIT(MESH_EVENT_ROLE_BASE + 5)  /* Flush deferred writes: a reboot/power-off waits on it */
+#define MESH_EVENT_BITCHAT       BIT(MESH_EVENT_ROLE_BASE + 6)  /* Bitchat: a phone wrote or subscribed, or bridge work is due */
 
 #ifdef ZEPHCORE_LORA
 static void save_prefs_to_flash(void);
 static void power_policy_tick(void);
 #endif
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+static void bitchat_process(void);
+static void bitchat_schedule(void);
+#endif
 
 #define MESH_EVENT_BASE          (MESH_EVENT_LORA_RX | MESH_EVENT_LORA_TX_DONE | \
 	MESH_EVENT_BLE_RX | MESH_EVENT_HOUSEKEEPING | MESH_EVENT_UI_ACTION |  \
 	MESH_EVENT_GPS_ACTION | MESH_EVENT_TX_DRAIN | MESH_EVENT_PREFS_DIRTY | \
-	MESH_EVENT_CONTACT_ITER | MESH_EVENT_LINK | MESH_EVENT_PERSIST)
+	MESH_EVENT_CONTACT_ITER | MESH_EVENT_LINK | MESH_EVENT_PERSIST | \
+	MESH_EVENT_BITCHAT)
 #if IS_ENABLED(CONFIG_ZEPHCORE_UI_DESIGN_JOYSTICK)
 #define MESH_EVENT_ALL           (MESH_EVENT_BASE | MESH_EVENT_JOYSTICK_LOOP)
 #else
@@ -208,7 +218,7 @@ extern "C" void zephcore_persist_before_off(void)
  * every frame; a command from any of them is served. */
 static MultiSerialInterface interface_manager;
 static CompanionSerial companion_serial(interface_manager);
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 static ZephyrBLEInterface ble_interface;
 #endif
 #if ZEPHCORE_USB_STACK
@@ -256,7 +266,7 @@ static const struct companion_link_cbs link_cbs = {
 	.on_disconnected = link_on_disconnected,
 };
 
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 #if IS_ENABLED(CONFIG_ZEPHCORE_BLE_DFU)
 static void ble_on_dfu_request(void)
 {
@@ -292,7 +302,7 @@ static uint8_t link_transports(void)
 {
 	uint8_t mask = 0;
 
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 	if (zephcore_ble_is_connected()) {
 		mask |= UI_LINK_BLE;
 	}
@@ -440,13 +450,19 @@ static void mesh_event_loop(void)
 			run_contact_iteration();
 		}
 
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+		if (events & MESH_EVENT_BITCHAT) {
+			bitchat_process();
+		}
+#endif
+
 		/* Radio/transport/TX events, and housekeeping for loop()'s own
 		 * deadlines (lazy contact/channel flush, send timeout, keep-alive),
 		 * which would otherwise wait for unrelated traffic. */
 		if (companion_mesh_ptr &&
 		    (events & (MESH_EVENT_LORA_RX | MESH_EVENT_LORA_TX_DONE |
 			       MESH_EVENT_BLE_RX | MESH_EVENT_TX_DRAIN |
-			       MESH_EVENT_HOUSEKEEPING))) {
+			       MESH_EVENT_HOUSEKEEPING | MESH_EVENT_BITCHAT))) {
 			companion_mesh_ptr->loop();
 		}
 
@@ -479,13 +495,16 @@ static void mesh_event_loop(void)
 				companion_mesh_ptr->msgWaitingWatchdog();
 			}
 
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 			/* Advertising watchdog: a transient bt_le_adv_start failure
 			 * otherwise leaves the node undiscoverable until reboot. */
 			if (zephcore_ble_is_enabled() && !zephcore_ble_is_connected() && !zephcore_ble_is_advertising()) {
 				LOG_WRN("BLE adv watchdog: not advertising, re-enabling");
 				zephcore_ble_set_enabled(true);
 			}
+#endif
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+			bitchat_ble_adv_check();
 #endif
 
 			mesh_housekeeping_ui_refresh();
@@ -513,6 +532,11 @@ static void mesh_event_loop(void)
 		if (events & MESH_EVENT_JOYSTICK_LOOP) {
 			joystick_ui_task.loop();
 		}
+#endif
+
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+		/* #mesh traffic in loop() may have queued bridge work */
+		bitchat_schedule();
 #endif
 	}
 }
@@ -590,6 +614,54 @@ static void save_prefs_to_flash(void)
 	data_store.savePrefs(companion_mesh_ptr->prefs);
 }
 
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+/* ========== Bitchat bridge ==========
+ * BLE callbacks queue packets and post MESH_EVENT_BITCHAT; the bridge runs
+ * here on the mesh thread, and a one-shot timer wakes it when its next relay,
+ * part, paced message or announce is due. */
+static BitchatBLELink bitchat_link;
+static CompanionBitchatPort bitchat_port(companion_mesh);
+static BitchatBridge bitchat_bridge(bitchat_port, bitchat_link, companion_mesh.self_id,
+				    companion_mesh.prefs.node_name, FIRMWARE_BUILD_EPOCH);
+
+static void bitchat_on_event(void)
+{
+	k_event_post(&mesh_events, MESH_EVENT_BITCHAT);
+}
+
+static void bitchat_timer_fn(struct k_timer *timer)
+{
+	ARG_UNUSED(timer);
+	k_event_post(&mesh_events, MESH_EVENT_BITCHAT);
+}
+K_TIMER_DEFINE(bitchat_timer, bitchat_timer_fn, NULL);
+
+static void bitchat_process(void)
+{
+	const uint8_t *packet;
+	size_t len;
+
+	if (bitchat_ble_take_subscribed()) {
+		bitchat_bridge.onClientSubscribed();
+	}
+	while ((packet = bitchat_ble_peek(&len)) != NULL) {
+		bitchat_bridge.onLinkPacket(packet, len);
+		bitchat_ble_pop();
+	}
+	bitchat_bridge.loop();
+}
+
+static void bitchat_schedule(void)
+{
+	uint32_t wait = bitchat_bridge.msUntilNextWork();
+	if (wait == UINT32_MAX) {
+		k_timer_stop(&bitchat_timer);
+	} else {
+		k_timer_start(&bitchat_timer, K_MSEC(wait), K_NO_WAIT);
+	}
+}
+#endif
+
 /* ========== Companion CLI ==========
  * The CommonCLI behind CompanionMesh::handleCommand, whose front-ends are the
  * app's CMD_RUN_CLI_COMMAND, the USB text console (the '<' sync byte tells V3
@@ -603,7 +675,7 @@ static bool companion_transport_tx_idle(void)
 	if (companion_serial.holding()) {
 		return false;
 	}
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 	if (!ble_interface.txIdle()) {
 		return false;
 	}
@@ -919,10 +991,15 @@ static void bt_ready(int err)
 
 	/* Advertises only if still enabled: the ble_disabled pref was applied
 	 * before bt_enable() (disableBluetooth() is recorded until start). */
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 #ifdef ZEPHCORE_LORA
 	zephcore_ble_start(companion_mesh.getDeviceName());
 #else
 	zephcore_ble_start(NULL);
+#endif
+#endif
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+	bitchat_ble_start(companion_mesh.prefs.node_name);
 #endif
 }
 #endif /* CONFIG_BT */
@@ -1032,7 +1109,7 @@ int main(void)
 	sensors.node_lon = companion_mesh.prefs.node_lon;
 
 	/* Saved BLE PIN (0 = Kconfig default) */
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 	if (companion_mesh.prefs.ble_pin >= 100000 && companion_mesh.prefs.ble_pin <= 999999) {
 		zephcore_ble_set_passkey(companion_mesh.prefs.ble_pin);
 		LOG_INF("BLE passkey loaded from prefs: %06u", companion_mesh.prefs.ble_pin);
@@ -1078,7 +1155,7 @@ int main(void)
 	ui_set_battery_provider(get_battery_mv, []() { return zephyr_board.getBattPercent(); });
 	companion_mesh.setRadioReconfigureCallback(radio_reconfigure);
 	companion_mesh.setPinChangeCallback([](uint32_t new_pin) {
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 		zephcore_ble_set_passkey(new_pin);
 #else
 		ARG_UNUSED(new_pin);
@@ -1202,8 +1279,14 @@ int main(void)
 #endif
 #endif
 
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+	bitchat_bridge.begin();
+	companion_mesh.initBitchat(&bitchat_bridge);
+	bitchat_ble_init(bitchat_on_event);
+#endif
+
 	/* Register every transport this build has, as upstream's main.cpp does. */
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 	zephcore_ble_init(&ble_cbs);
 	interface_manager.addInterface(InterfaceType::Bluetooth, &ble_interface);
 #endif

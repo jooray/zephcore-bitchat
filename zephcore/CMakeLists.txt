@@ -672,7 +672,7 @@ else()
   # has in upstream's MultiSerialInterface — BLE NUS when there is a
   # controller, TCP (native Linux, WiFi companion), and the wired link below.
   target_sources(app PRIVATE adapters/transport/frame_txq.c)
-  if(CONFIG_BT)
+  if(CONFIG_ZEPHCORE_COMPANION_BLE)
     message(STATUS "ZephCore Companion Transport: BLE NUS")
     target_sources(app PRIVATE adapters/ble/ZephyrBLE.cpp)
     if(CONFIG_BT_GATT_SERVICE_CHANGED)
@@ -734,6 +734,7 @@ else()
       helpers/bitchat/BitchatProtocol.cpp
       helpers/bitchat/BitchatBridge.cpp
       lib/miniz/miniz_tinfl.c
+      adapters/ble/BitchatBLE.cpp
     )
     target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/lib/miniz)
   endif()

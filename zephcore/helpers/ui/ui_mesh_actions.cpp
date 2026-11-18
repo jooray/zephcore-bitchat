@@ -294,7 +294,7 @@ extern "C" void mesh_handle_ui_actions(void)
 
 	if (actions & UI_ACTION_BLE_TOGGLE) {
 		bool bd = atomic_get(&pending_ble_disabled) != 0;
-#if IS_ENABLED(CONFIG_BT)
+#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_BLE)
 		zephcore_ble_set_enabled(!bd);
 #endif
 		s_mesh->prefs.ble_disabled = bd ? 1 : 0;

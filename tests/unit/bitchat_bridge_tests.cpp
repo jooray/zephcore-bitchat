@@ -391,7 +391,7 @@ TEST(bitchat_bridge_clock_trusted, "UNIT-BITCHAT-BRIDGE-009", "A plausible RTC i
     CHECK(g_port.sent.empty());
 }
 
-TEST(bitchat_bridge_fragments, "UNIT-BITCHAT-BRIDGE-010", "Fragments are reassembled in order and the message relayed from loop()") {
+TEST(bitchat_bridge_fragments, "UNIT-BITCHAT-BRIDGE-010", "Fragments are reassembled in order and the message relayed") {
     setup();
     Phone phone;
     std::string body(300, 'f');
@@ -414,9 +414,8 @@ TEST(bitchat_bridge_fragments, "UNIT-BITCHAT-BRIDGE-010", "Fragments are reassem
     write(frag("FRAGID02", 0, 3, 0, third, NOW_MS + 10000));
     write(frag("FRAGID02", 0, 3, 0, third, NOW_MS + 11000));
     write(frag("FRAGID02", 1, 3, third, third, NOW_MS + 12000));
+    // the last fragment completes it: 300 bytes skip the relay delay, part 1 goes now
     write(frag("FRAGID02", 2, 3, 2 * third, last, NOW_MS + 13000));
-    CHECK(g_bridge.msUntilNextWork() == 0u);
-    advance(0);   // processed here; 300 bytes skip the relay delay
     CHECK(g_port.sent.size() == 1u);
     CHECK(g_port.sent[0].text.find("[1/3] ") == 0u);
     advance(15000);

@@ -53,7 +53,7 @@ bool BitchatDuplicateCache::isDuplicate(const BitchatMessage &msg)
 	uint32_t hash = calculateHash(msg);
 	uint32_t ts = (uint32_t)(msg.timestamp / 1000);
 	for (size_t i = 0; i < BITCHAT_DUPLICATE_CACHE_SIZE; i++) {
-		if (!_cache[i].valid || _cache[i].hash != hash) continue;
+		if (_cache[i].timestamp == 0 || _cache[i].hash != hash) continue;
 		int32_t diff = (int32_t)ts - (int32_t)_cache[i].timestamp;
 		if (diff >= -5 && diff <= 5) return true;
 	}
@@ -64,8 +64,8 @@ bool BitchatDuplicateCache::isDuplicate(const BitchatMessage &msg)
 void BitchatDuplicateCache::addMessage(const BitchatMessage &msg)
 {
 	_cache[_next].hash = calculateHash(msg);
-	_cache[_next].timestamp = (uint32_t)(msg.timestamp / 1000);
-	_cache[_next].valid = true;
+	uint32_t ts = (uint32_t)(msg.timestamp / 1000);
+	_cache[_next].timestamp = ts ? ts : 1;
 	_next = (_next + 1) % BITCHAT_DUPLICATE_CACHE_SIZE;
 }
 

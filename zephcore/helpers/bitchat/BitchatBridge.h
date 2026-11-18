@@ -218,6 +218,7 @@ private:
 	uint32_t nowMs() { return (uint32_t)_port.uptimeMs(); }
 
 	void processMessage(const BitchatMessage &msg, const uint8_t *raw, size_t rawLen);
+	void processReassembled();
 	void handleChannelText(const BitchatMessage &msg, const uint8_t *raw, size_t rawLen);
 	void handleAnnounce(const BitchatMessage &msg);
 	void handleRequestSync(const BitchatMessage &msg);

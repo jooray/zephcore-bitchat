@@ -116,8 +116,7 @@ public:
 private:
 	struct Entry {
 		uint32_t hash;
-		uint32_t timestamp;  /* seconds */
-		bool valid;
+		uint32_t timestamp;  /* seconds; 0 = empty slot */
 	};
 	Entry _cache[BITCHAT_DUPLICATE_CACHE_SIZE];
 	size_t _next;

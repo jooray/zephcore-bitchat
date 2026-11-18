@@ -25,8 +25,7 @@ const uint8_t BITCHAT_MESH_CHANNEL_KEY[16] = {
 
 /* Scratch shared by the bridge's mesh-thread entry points (never re-entered) */
 static BitchatMessage s_rx;           /* packet being processed */
-static BitchatMessage s_reassembled;  /* completed fragment set, processed from loop() */
-static uint8_t s_reassembledRaw[BITCHAT_REASSEMBLY_SIZE];
+static uint8_t s_reassembledRaw[BITCHAT_REASSEMBLY_SIZE];  /* completed fragment set, parsed in loop() */
 static size_t s_reassembledLen;
 static BitchatMessage s_tx;           /* packet being built */
 static uint8_t s_wire[512];           /* encode / signing preimage */
@@ -79,10 +78,7 @@ void BitchatBridge::loop()
 	processPendingParts();
 	processOutboundQueue();
 
-	if (_hasReassembled) {
-		_hasReassembled = false;
-		processMessage(s_reassembled, s_reassembledRaw, s_reassembledLen);
-	}
+	processReassembled();
 
 	if (!_link.hasSubscriber()) {
 		_clientHeard = false;
@@ -162,6 +158,23 @@ void BitchatBridge::onLinkPacket(const uint8_t *data, size_t len)
 	int frame = BitchatProtocol::frameLength(data, len);
 	size_t rawLen = (frame > 0 && (size_t)frame <= len) ? (size_t)frame : len;
 	processMessage(s_rx, data, rawLen);
+	processReassembled();
+}
+
+void BitchatBridge::processReassembled()
+{
+	if (!_hasReassembled) return;
+	_hasReassembled = false;
+	/* Runs after the last fragment's own processing, with s_rx free again. A
+	 * reassembled fragment is not reassembled further. */
+	if (!BitchatProtocol::parseMessage(s_reassembledRaw, s_reassembledLen, s_rx) ||
+	    !BitchatProtocol::validateMessage(s_rx) ||
+	    s_rx.type == BITCHAT_MSG_FRAGMENT || s_rx.type == BITCHAT_MSG_FRAGMENT_NEW) {
+		return;
+	}
+	int frame = BitchatProtocol::frameLength(s_reassembledRaw, s_reassembledLen);
+	if (frame > 0 && (size_t)frame < s_reassembledLen) s_reassembledLen = (size_t)frame;
+	processMessage(s_rx, s_reassembledRaw, s_reassembledLen);
 }
 
 void BitchatBridge::processMessage(const BitchatMessage &msg, const uint8_t *raw, size_t rawLen)
@@ -690,13 +703,7 @@ void BitchatBridge::handleFragment(const BitchatMessage &msg)
 	buf->active = false;
 	memcpy(s_reassembledRaw, buf->data, buf->dataLen);
 	s_reassembledLen = buf->dataLen;
-	if (!BitchatProtocol::parseMessage(s_reassembledRaw, s_reassembledLen, s_reassembled) ||
-	    !BitchatProtocol::validateMessage(s_reassembled)) {
-		return;
-	}
-	int frame = BitchatProtocol::frameLength(s_reassembledRaw, s_reassembledLen);
-	if (frame > 0 && (size_t)frame < s_reassembledLen) s_reassembledLen = (size_t)frame;
-	_hasReassembled = true;  /* processed from loop(), not inside this call chain */
+	_hasReassembled = true;  /* parsed and processed from loop(), not inside this call chain */
 }
 
 /* ========== MeshCore -> Bitchat ========== */
