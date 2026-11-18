@@ -24,7 +24,9 @@ values: never copy the production algorithm into the test or loosen an expectati
 
 - `support/zephyr/`: logging, kernel and random headers reduced to what the sources include.
 - `support/hash_capture.cpp`: SHA-256 records its input and returns marker bytes, so packet hashing is tested
-  for the bytes it hashes, not for cryptography. `Utils.cpp` is not linked.
+  for the bytes it hashes, not for cryptography. The Bitchat cases switch it to a test-local FIPS 180-4
+  reference (`support/sha256_reference.cpp`), because peer and packet IDs are digests the phone apps recompute.
+  `Utils.cpp` is not linked.
 - `support/identity_utils_boundary.cpp`: the Utils entry points Identity needs for hex, RNG and key recovery
   throw if reached. Signing, verification, ECDH and storage run the real Identity and Monocypher.
 - The Dispatcher runs over a scripted `Radio`, a fake millisecond clock and the real packet pool.

@@ -35,8 +35,12 @@ add_executable(zephcore_unit
   unit/gps_guard_tests.cpp
   unit/kiss_modem_tests.cpp
   unit/chat_contacts_tests.cpp
+  unit/bitchat_split_tests.cpp
+  unit/bitchat_timesync_tests.cpp
+  unit/bitchat_protocol_tests.cpp
   support/hash_capture.cpp
   support/identity_utils_boundary.cpp
+  support/sha256_reference.cpp
   ${PRODUCTION}/src/Dispatcher.cpp
   ${PRODUCTION}/src/Identity.cpp
   ${PRODUCTION}/lib/monocypher/monocypher.c
@@ -57,13 +61,15 @@ add_executable(zephcore_unit
   ${PRODUCTION}/helpers/gps_cli_text.cpp
   ${PRODUCTION}/helpers/gps_guard.cpp
   ${PRODUCTION}/app/KissModem.cpp
+  ${PRODUCTION}/helpers/bitchat/BitchatProtocol.cpp
+  ${PRODUCTION}/lib/miniz/miniz_tinfl.c
 )
 target_compile_features(zephcore_unit PRIVATE cxx_std_17)
 target_compile_definitions(zephcore_unit PRIVATE CONFIG_ZEPHCORE_PACKET_LOGGING=0
   CONFIG_ZEPHCORE_UI_DESIGN_JOYSTICK=1 CONFIG_ZEPHCORE_UI_DESIGN_BUTTON=0)
 target_include_directories(zephcore_unit PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}" support unit ${PRODUCTION} ${PRODUCTION}/include ${PRODUCTION}/helpers ${PRODUCTION}/helpers/compat
-  ${PRODUCTION}/lib/monocypher
+  ${PRODUCTION}/lib/monocypher ${PRODUCTION}/lib/miniz
   ${PRODUCTION}/adapters/radio
   ${PRODUCTION}/patches/zephyr-new/include ${PRODUCTION}/patches/zephyr-new/drivers/lora/lr11xx)
 if(MSVC)
