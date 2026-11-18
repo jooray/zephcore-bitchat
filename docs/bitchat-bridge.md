@@ -129,7 +129,7 @@ NUS transport's queues it replaces give back 9 KB. wio_tracker_l1 is left with 6
 ## Verification
 
 - **Host tests** (`python3 tests/run.py run --profile quick`): 44 Bitchat cases, all passing, 162 native cases in
-  total; the Bitchat cases also pass under ASan/UBSan (macOS clang). They cover the fork's split and clock-policy
+  total (172 passing with the 10 harness tests); the Bitchat cases also pass under ASan/UBSan (macOS clang). They cover the fork's split and clock-policy
   tests, v1/v2 decode and encode against hand-written bytes, the signing preimage, a signed announce checked the
   way the apps check it (peer ID from the noise key, signature by the announced key), raw and zlib inflate with
   fixed and dynamic Huffman blocks, the packet ID, and the bridge against a scripted mesh and link: relay delay
