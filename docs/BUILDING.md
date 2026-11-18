@@ -50,6 +50,7 @@ west build -b <board> zephcore --pristine -- -DEXTRA_CONF_FILE="boards/common/<f
 | `wifi_ota.conf` | WiFi AP + HTTP firmware update | ESP32 repeaters; needs MCUboot, so `--sysbuild` |
 | `wifi_companion.conf` | App over TCP on your WiFi | Added automatically for boards whose manifest declares `wifi: true` |
 | `ble_ota.conf` | Firmware update over BLE (MCUmgr, nRF Connect Device Manager) | Added automatically to ESP32 S3/C-series companions built with `--sysbuild`, unless the manifest says `ble_ota: false` |
+| `bitchat.conf` | Bitchat BLE bridge for `#mesh` ([bitchat-bridge.md](bitchat-bridge.md)) | Companion only; replaces the BLE companion link, the app connects over USB/UART |
 
 Board strings are in [supported_boards.md](supported_boards.md). Examples:
 

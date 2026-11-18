@@ -846,6 +846,26 @@ Full command reference with constraints and remote-admin restrictions: `CLI_comm
 - One of the companion transports served at the same time (BLE, USB/UART, TCP; [7.6](#76-wifi--mqtt--tcp-transports))
 - Debug: build with `debug.conf` plus `-DCONFIG_ZEPHCORE_BLE_LOG_LEVEL_DBG=y` for adapter-level DBG logging
 
+### 7.1.1 Bitchat bridge (`adapters/ble/BitchatBLE.cpp`, `helpers/bitchat/`)
+
+Optional companion feature (`CONFIG_ZEPHCORE_BITCHAT`, `boards/common/bitchat.conf`), off by default; user
+view and protocol baseline in [bitchat-bridge.md](bitchat-bridge.md).
+- The bridge owns the BLE stack: `ZEPHCORE_COMPANION_BLE` (the NUS transport, `ZephyrBLE.cpp`, buttonless DFU)
+  is off, so the app connects over USB or UART.
+- One open GATT service `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C`, one read/write/notify characteristic
+  `A1B2C3D4-E5F6-4A5B-8C9D-0E1F2A3B4C5D`; no SMP request, identity address, service UUID in the advertisement and
+  the node name in the scan response. `BT_MAX_CONN=3`, ATT MTU 517; advertising restarts after each connection
+  while a slot is free, and the housekeeping tick restarts it if it stopped (bounded recovery, §15).
+- Threading: the BT RX thread writes each phone write into a 4-slot SPSC ring and posts `MESH_EVENT_BITCHAT`;
+  `BitchatBridge` runs on the mesh thread and is woken again by a one-shot timer at its next deadline
+  (`msUntilNextWork()`); notifications leave from the system work queue (never blocking on ATT buffers, a
+  packet is dropped after 2 s without one).
+- `CompanionMesh::onChannelMessageRecv` hands every channel text to the bridge, which keeps `#mesh`
+  (`SHA256("#mesh")[0:16]`); the bridge sends with `BaseChatMesh::sendGroupMessage`. It sets the RTC only
+  forward and only when it was below the build epoch or set by the bridge.
+- RAM (static): about 30 KB on nRF52840 (bridge state 10.4 KB, inflater 8.4 KB, packet buffers and queues),
+  partly offset by the NUS queues it replaces; numbers per board in bitchat-bridge.md.
+
 ### 7.2 DataStore (`adapters/datastore/`)
 
 - **Internal**: LittleFS on flash (`/lfs`), 256-byte cache for reduced flash I/O
