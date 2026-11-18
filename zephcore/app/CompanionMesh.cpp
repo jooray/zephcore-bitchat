@@ -17,6 +17,9 @@
 #if IS_ENABLED(CONFIG_BT)
 #include <adapters/ble/ZephyrBLE.h>
 #endif
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+#include <helpers/bitchat/BitchatBridge.h>
+#endif
 #include <adapters/gps/ZephyrGPSManager.h>
 #include <helpers/time_sync.h>
 #if IS_ENABLED(CONFIG_ZEPHCORE_UI_DESIGN_BUTTON) || IS_ENABLED(CONFIG_ZEPHCORE_UI_DESIGN_JOYSTICK)
@@ -1081,6 +1084,11 @@ void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh
 	uint32_t timestamp, const char *text)
 {
 	LOG_INF("onChannelMessageRecv: timestamp=%u text='%s'", timestamp, text);
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+	if (_bitchat != nullptr) {
+		_bitchat->onMeshChannelMessage(channel, timestamp, text);
+	}
+#endif
 
 	// Build incoming channel message frame
 	uint8_t frame[MAX_FRAME_SIZE];

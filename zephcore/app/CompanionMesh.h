@@ -90,6 +90,8 @@ typedef void (*PinChangeCallback)(uint32_t new_pin);
 typedef void (*CompanionCLICallback)(const char *command, uint32_t sender_timestamp,
 	uint8_t reply_hdr_used, char *reply);
 
+class BitchatBridge;
+
 class CompanionMesh : public BaseChatMesh, public DataStoreHost {
 public:
 	CompanionMesh(mesh::Radio &radio, mesh::MillisecondClock &ms, mesh::RNG &rng,
@@ -117,6 +119,8 @@ public:
 	void setRadioReconfigureCallback(RadioReconfigureCallback cb) { _radio_reconfig_cb = cb; }
 	void setPinChangeCallback(PinChangeCallback cb) { _pin_change_cb = cb; }
 	void setCLICallback(CompanionCLICallback cb) { _cli_exec_cb = cb; }
+	/* #mesh channel messages are also handed to the Bitchat bridge */
+	void initBitchat(BitchatBridge *bridge) { _bitchat = bridge; }
 
 	/* The companion CLI (upstream MyMesh::handleCommand). Front-ends: the app's
 	 * CMD_RUN_CLI_COMMAND, the USB text console and the v-contact chat (all
@@ -374,6 +378,7 @@ private:
 		uint8_t hops) override;
 
 	uint8_t _app_target_ver;
+	BitchatBridge *_bitchat = nullptr;
 
 	/* Flood scope for transport filtering (all zeros = disabled) */
 	TransportKey _send_scope;

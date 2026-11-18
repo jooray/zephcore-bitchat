@@ -456,6 +456,55 @@ config ZEPHCORE_BLE_DFU
 
 endmenu # BLE Configuration
 
+menu "Bitchat Bridge"
+
+config ZEPHCORE_BITCHAT
+	bool "Bitchat BLE bridge for the #mesh channel"
+	depends on ZEPHCORE_ROLE_COMPANION && BT_PERIPHERAL
+	help
+	  Relay the MeshCore #mesh channel to and from Bitchat phones over
+	  BLE (docs/bitchat-bridge.md). The bridge owns the BLE stack: the
+	  companion NUS transport is left out, so the MeshCore app connects
+	  over USB or UART (boards/common/bitchat.conf).
+
+if ZEPHCORE_BITCHAT
+
+config ZEPHCORE_BITCHAT_MAX_PAYLOAD
+	int "Largest decoded Bitchat payload (bytes)"
+	default 1024
+	range 256 2048
+	help
+	  Messages that inflate or reassemble to more are dropped. Three
+	  packet buffers and the fragment buffers scale with it.
+
+config ZEPHCORE_BITCHAT_TX_QUEUE_SLOTS
+	int "MeshCore -> Bitchat queue (99-byte parts)"
+	default 12
+	range 4 64
+	help
+	  Parts waiting for the apps' per-sender rate budget. A message that
+	  does not fit whole is dropped.
+
+config ZEPHCORE_BITCHAT_HISTORY_SLOTS
+	int "Packets kept for REQUEST_SYNC"
+	default 8
+	range 1 32
+
+config ZEPHCORE_BITCHAT_FRAGMENT_BUFFERS
+	int "Concurrent fragmented messages"
+	default 2
+	range 1 4
+
+endif # ZEPHCORE_BITCHAT
+
+endmenu # Bitchat Bridge
+
+config ZEPHCORE_COMPANION_BLE
+	bool
+	default y if BT && !ZEPHCORE_BITCHAT
+	help
+	  The companion protocol over BLE NUS (adapters/ble/ZephyrBLE.cpp).
+
 menu "Companion TCP Transport"
 
 config ZEPHCORE_TRANSPORT_TCP

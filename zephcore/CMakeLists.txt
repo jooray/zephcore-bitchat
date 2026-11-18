@@ -728,6 +728,15 @@ else()
   target_include_directories(app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/adapters/usb
   )
+  if(CONFIG_ZEPHCORE_BITCHAT)
+    message(STATUS "ZephCore Bitchat bridge: ENABLED")
+    target_sources(app PRIVATE
+      helpers/bitchat/BitchatProtocol.cpp
+      helpers/bitchat/BitchatBridge.cpp
+      lib/miniz/miniz_tinfl.c
+    )
+    target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/lib/miniz)
+  endif()
   target_compile_definitions(app PRIVATE ZEPHCORE_COMPANION=1)
 endif()
 

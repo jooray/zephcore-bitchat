@@ -38,6 +38,7 @@ add_executable(zephcore_unit
   unit/bitchat_split_tests.cpp
   unit/bitchat_timesync_tests.cpp
   unit/bitchat_protocol_tests.cpp
+  unit/bitchat_bridge_tests.cpp
   support/hash_capture.cpp
   support/identity_utils_boundary.cpp
   support/sha256_reference.cpp
@@ -62,6 +63,7 @@ add_executable(zephcore_unit
   ${PRODUCTION}/helpers/gps_guard.cpp
   ${PRODUCTION}/app/KissModem.cpp
   ${PRODUCTION}/helpers/bitchat/BitchatProtocol.cpp
+  ${PRODUCTION}/helpers/bitchat/BitchatBridge.cpp
   ${PRODUCTION}/lib/miniz/miniz_tinfl.c
 )
 target_compile_features(zephcore_unit PRIVATE cxx_std_17)
