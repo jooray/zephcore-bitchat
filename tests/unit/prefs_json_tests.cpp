@@ -25,6 +25,7 @@ public:
 
 TEST(pjson_companion_roundtrip, "UNIT-PJSON-001", "Companion prefs survive prefs.json field for field") {
     NodePrefs p = sample();
+    strcpy(p.bitchat_region, "eu-central");
     MemStream s;
     CHECK(companionPrefsToJson(p, s));
     NodePrefs q = defaults();
@@ -34,6 +35,7 @@ TEST(pjson_companion_roundtrip, "UNIT-PJSON-001", "Companion prefs survive prefs
     // prefs.json only: not in the binary layout.
     CHECK(q.led_brightness == 42);
     CHECK(q.offgrid_home_freq == 869.618f);
+    CHECK(std::strcmp(q.bitchat_region, "eu-central") == 0);
 }
 
 TEST(pjson_server_roundtrip, "UNIT-PJSON-002", "Server prefs survive prefs.json field for field") {

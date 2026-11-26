@@ -40,8 +40,7 @@ uint32_t BitchatDuplicateCache::calculateHash(const BitchatMessage &msg)
 	hash *= 16777619u;
 	hash ^= (msg.payloadLength >> 8) & 0xFF;
 	hash *= 16777619u;
-	size_t n = msg.payloadLength < 16 ? msg.payloadLength : 16;
-	for (size_t i = 0; i < n; i++) {
+	for (size_t i = 0; i < msg.payloadLength; i++) {
 		hash ^= msg.payload[i];
 		hash *= 16777619u;
 	}
@@ -71,15 +70,17 @@ void BitchatDuplicateCache::addMessage(const BitchatMessage &msg)
 
 /* ---------- inflate ---------- */
 
-int BitchatProtocol::inflatePayload(const uint8_t *in, size_t inLen, uint8_t *out, size_t outCap)
+int BitchatProtocol::inflatePayload(const uint8_t *in, size_t inLen, uint8_t *out, size_t outCap,
+				    uint8_t version)
 {
-	/* Android CompressionUtil: 2-byte big-endian original size, then raw deflate */
-	if (inLen < 3) return -1;
-	uint16_t originalSize = readBE16(in);
-	if (originalSize > outCap) return -1;
+	/* BinaryProtocol: original size prefix (2B BE for v1, 4B BE for v2+), then raw deflate */
+	size_t prefixLen = (version >= BITCHAT_VERSION_2) ? 4 : 2;
+	if (inLen <= prefixLen) return -1;
+	uint32_t originalSize = (version >= BITCHAT_VERSION_2) ? readBE32(in) : readBE16(in);
+	if (originalSize == 0 || originalSize > outCap) return -1;
 
-	const uint8_t *src = in + 2;
-	size_t srcLen = inLen - 2;
+	const uint8_t *src = in + prefixLen;
+	size_t srcLen = inLen - prefixLen;
 	static const mz_uint32 attempts[2] = {
 		TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 		TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | TINFL_FLAG_PARSE_ZLIB_HEADER,
@@ -89,7 +90,7 @@ int BitchatProtocol::inflatePayload(const uint8_t *in, size_t inLen, uint8_t *ou
 		size_t outBytes = outCap;
 		tinfl_init(&s_inflater);
 		tinfl_status st = tinfl_decompress(&s_inflater, src, &inBytes, out, out, &outBytes, attempts[a]);
-		if (st == TINFL_STATUS_DONE && outBytes <= outCap) {
+		if (st == TINFL_STATUS_DONE && outBytes == originalSize) {
 			return (int)outBytes;
 		}
 	}
@@ -184,7 +185,7 @@ bool BitchatProtocol::parseMessage(const uint8_t *data, size_t length, BitchatMe
 		/* Fragments may inherit the compressed flag but carry raw bytes */
 		bool isFragment = msg.type == BITCHAT_MSG_FRAGMENT || msg.type == BITCHAT_MSG_FRAGMENT_NEW;
 		if (msg.isCompressed() && !isFragment) {
-			int n = inflatePayload(&data[offset], payloadLen, msg.payload, sizeof(msg.payload));
+			int n = inflatePayload(&data[offset], payloadLen, msg.payload, sizeof(msg.payload), msg.version);
 			if (n < 0) return false;
 			msg.payloadLength = (uint16_t)n;
 			msg.flags &= ~BITCHAT_FLAG_IS_COMPRESSED;

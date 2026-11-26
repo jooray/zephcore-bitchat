@@ -214,6 +214,7 @@ struct NodePrefs {
 	uint8_t loop_detect;            // LOOP_DETECT_{OFF,MINIMAL,MODERATE,STRICT}
 	char default_scope_name[31];    // companion: default flood scope region name ("" = null)
 	uint8_t default_scope_key[16];  // companion: default flood scope TransportKey
+	char bitchat_region[31];        // companion: optional Bitchat -> MeshCore region scope ("" = use default_scope)
 	uint8_t ble_disabled;           // 1 = BLE advertising off
 	uint8_t display_brightness;     // 0 = default (100%), else 10–100
 	uint8_t wake_on_msg;            // 0 = don't wake display on message, 1 = wake (default)
@@ -322,6 +323,7 @@ static inline void sanitizeNodePrefs(NodePrefs* p) {
 	p->guest_password[sizeof(p->guest_password) - 1] = '\0';
 	p->owner_info[sizeof(p->owner_info) - 1] = '\0';
 	p->default_scope_name[sizeof(p->default_scope_name) - 1] = '\0';
+	p->bitchat_region[sizeof(p->bitchat_region) - 1] = '\0';
 	p->wifi_ssid[sizeof(p->wifi_ssid) - 1] = '\0';
 	p->wifi_pwd[sizeof(p->wifi_pwd) - 1] = '\0';
 	p->wifi_enabled = saneBool(p->wifi_enabled, (uint8_t)1);

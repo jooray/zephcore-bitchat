@@ -130,6 +130,7 @@ private:
 	};
 	struct CachedPacket {
 		uint8_t packetId[16];
+		uint64_t timestamp;
 		uint32_t addedMs;
 		uint16_t len;
 		uint8_t wire[BITCHAT_HISTORY_SLOT_SIZE];
@@ -159,10 +160,11 @@ private:
 	};
 	struct GCSFilter {
 		uint8_t p;
-		uint32_t n;
 		uint32_t m;
 		const uint8_t *data;
 		size_t dataLen;
+		uint64_t sinceTimestamp;
+		bool hasSince;
 		bool mightContain(const uint8_t *packetId16) const;
 	};
 
@@ -214,6 +216,7 @@ private:
 	uint32_t _txLinkTokens;
 	uint32_t _txLastRefillMs;
 	uint32_t _txDropped;
+	uint64_t _lastTxTimestamp;
 
 	uint32_t nowMs() { return (uint32_t)_port.uptimeMs(); }
 
@@ -232,6 +235,7 @@ private:
 	void expireHistory(uint32_t now);
 
 	void cachePeer(uint64_t peerId, const char *nickname);
+	void evictPeer(uint64_t peerId);
 	const char *lookupPeerNickname(uint64_t peerId);
 
 	/* Bitchat -> MeshCore */

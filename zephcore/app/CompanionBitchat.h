@@ -27,7 +27,7 @@ public:
 	bool sendChannelText(mesh::GroupChannel &channel, uint32_t timestamp, const char *sender,
 			     const char *text) override
 	{
-		return _mesh.sendGroupMessage(timestamp, channel, sender, text, (int)strlen(text));
+		return _mesh.sendBitchatGroupMessage(timestamp, channel, sender, text);
 	}
 	uint32_t random(uint32_t max) override { return max ? sys_rand32_get() % max : 0; }
 

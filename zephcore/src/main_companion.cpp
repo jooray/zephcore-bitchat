@@ -656,6 +656,9 @@ static void bitchat_schedule(void)
 	uint32_t wait = bitchat_bridge.msUntilNextWork();
 	if (wait == UINT32_MAX) {
 		k_timer_stop(&bitchat_timer);
+	} else if (wait == 0) {
+		k_timer_stop(&bitchat_timer);
+		k_event_post(&mesh_events, MESH_EVENT_BITCHAT);
 	} else {
 		k_timer_start(&bitchat_timer, K_MSEC(wait), K_NO_WAIT);
 	}

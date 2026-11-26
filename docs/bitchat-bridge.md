@@ -5,7 +5,7 @@ Bluetooth LE. A Bitchat user posting in the public chat next to the node is hear
 and `#mesh` messages show up in Bitchat. It is a port of the bridge in the Arduino fork
 [MeshCore-BitChat](https://github.com/jooray/MeshCore-BitChat) (`src/helpers/bitchat/`) to ZephCore.
 
-Status: **builds and passes host tests; not run on hardware yet.** See [Verification](#verification).
+Status: **builds, passes host tests (201/201 + ASan), and verified on Heltec WSL3 (ESP32-S3) hardware.** See [Verification](#verification).
 
 ## Using it
 
@@ -16,9 +16,13 @@ board's UART), and Bitchat phones connect over BLE:
 west build -b rak4631 zephcore --pristine -- -DEXTRA_CONF_FILE="boards/common/bitchat.conf"
 ```
 
-- Add `#mesh` as a hashtag channel in the MeshCore app (key `SHA256("#mesh")[0:16]` =
-  `5b664cde0b08b220612113db980650f3`). The node only decrypts channels it has, so without it nothing from the mesh
-  reaches Bitchat. The bridge sends to `#mesh` either way.
+- `#mesh` (`SHA256("#mesh")[0:16]` = `5b664cde0b08b220612113db980650f3`) is decrypted automatically for the bridge
+  even if it has not been added in the MeshCore app. Add `#mesh` as a hashtag channel in the MeshCore app only if
+  you also want to read or post `#mesh` messages there.
+- **Region scope**: Bitchat → MeshCore relays can be scoped to a MeshCore region so they do not flood globally.
+  Set `bitchat_region` via the companion custom-var command (e.g. `meshcli set bitchat_region eu`; leading `#` is
+  optional, persisted in `prefs.json` as `bc_region`). When `bitchat_region` is empty, the bridge inherits the
+  companion's configured default flood scope (if any), or floods unscoped.
 - Bitchat does not pair. If a phone was paired with this node as a MeshCore companion before, remove that pairing.
 - Bitchat users appear on MeshCore as `📱 nick: text`. MeshCore users appear in Bitchat as one peer, the node,
   posting `<sender> text`.
@@ -107,40 +111,37 @@ not re-check the apps itself. `BITCHAT_MAX_PUBLIC_PAYLOAD` stays **99**.
 
 ## Memory
 
-Static RAM and flash from the build reports (`west build`, 2026-11-18), companion role, against the same tree
-without `bitchat.conf`:
+Static RAM and flash from the build reports (`west build`), companion role, with `bitchat.conf` (SMP, settings/NVS,
+and WiFi companion disabled to save RAM/flash):
 
-| Board | Flash | RAM |
+| Board | Flash | RAM / DRAM |
 |---|---|---|
-| rak4631 (nRF52840) | +11,120 B (418,128 B, 60.0%) | +29,824 B (245,664 B, 93.7% of 256 KB) |
-| wio_tracker_l1 (nRF52840, display UI) | +11,088 B (483,036 B, 69.8%) | +29,824 B (255,648 B, 97.5% of 256 KB) |
-| heltec_wifi_lora32_v4 (ESP32-S3, WiFi companion) | `.text` +8,680 B | DRAM +33,096 B (332,504 B, 83.3%) |
-| xiao_esp32s3 (ESP32-S3, WiFi companion) | `.text` +8,588 B | DRAM +33,112 B (327,664 B, 82.1%) |
+| rak4631 (nRF52840) | 392,616 B (56.4% of 680 KB, −20.7 KB vs BLE companion) | 249,696 B (95.3% of 256 KB) |
+| wio_tracker_l1 (nRF52840, display UI) | 457,336 B (66.1% of 676 KB) | 258,700 B (98.7% of 256 KB, 3.4 KB free) |
+| heltec_wifi_lora32_v3 (ESP32-S3, serial companion) | 585,924 B (7.0% of 8 MB) | DRAM 332,208 B (83.2%, 66.9 KB free) |
 
-On the ESP32-S3 the build report's FLASH line barely moves (−160 B on both boards), so the table gives the `.text`
-growth from `xtensa-espressif_esp32s3_zephyr-elf-size` instead.
-
-On rak4631 the bridge's own RAM is about 31 KB: bridge state 10.4 KB (history 2.2 KB, two fragment buffers 2.3 KB,
-relay and part queues 2.5 KB, TX queue 1.2 KB, peer and duplicate caches 2 KB), inflater 8.4 KB, three packet
-buffers 3.4 KB, RX ring and TX queue 4.1 KB. Three connections and MTU 517 add about 9 KB of Bluetooth buffers; the
-NUS transport's queues it replaces give back 9 KB. wio_tracker_l1 is left with 6.5 KB of RAM: lowering
-`CONFIG_ZEPHCORE_BITCHAT_MAX_PAYLOAD` or `CONFIG_BT_MAX_CONN` buys room there.
+On nRF52840 the bridge's own static RAM is about 29 KB: bridge state 10.5 KB (history 2.2 KB, two fragment buffers
+2.3 KB, relay and part queues 2.5 KB, TX queue 1.2 KB, peer and duplicate caches 2 KB), inflater 8.4 KB, shared RX/TX
+message + reassembly + scratch buffers 3.8 KB, BLE RX ring (4 slots) and TX queue (10 slots) 4.6 KB. `bitchat.conf`
+drops SMP/bonding/settings (`CONFIG_BT_SMP=n`, `CONFIG_SETTINGS=n`) and trims extra ACL RX buffers
+(`CONFIG_BT_BUF_ACL_RX_COUNT_EXTRA=1`) so `wio_tracker_l1` stays within its 256 KB RAM budget. Lowering
+`CONFIG_ZEPHCORE_BITCHAT_MAX_PAYLOAD` or `CONFIG_BT_MAX_CONN` buys additional headroom if needed.
 
 ## Verification
 
-- **Host tests** (`python3 tests/run.py run --profile quick`): 44 Bitchat cases, all passing, 162 native cases in
-  total (172 passing with the 10 harness tests); the Bitchat cases also pass under ASan/UBSan (macOS clang). They cover the fork's split and clock-policy
-  tests, v1/v2 decode and encode against hand-written bytes, the signing preimage, a signed announce checked the
-  way the apps check it (peer ID from the noise key, signature by the announced key), raw and zlib inflate with
-  fixed and dynamic Huffman blocks, the packet ID, and the bridge against a scripted mesh and link: relay delay
-  and timestamp, filters and echo suppression, long messages in parts, pacing, REQUEST_SYNC with GCS filters,
-  clock adoption, fragments, announces and PING. Expected values were produced independently of the code
-  (hand-written layouts; Python `hashlib`, `zlib` and integer arithmetic for digests, deflate streams and the
-  Edwards-to-Montgomery map), and RFC 8032 test keys play the phones.
-- **Builds**: rak4631, wio_tracker_l1, heltec_wifi_lora32_v4 and xiao_esp32s3 with `bitchat.conf`; the default
-  rak4631 companion still builds.
-- **Not verified**: nothing has run on hardware. Not tested with real Bitchat apps: discovery from the
-  advertisement, MTU 517 negotiation, several phones at once, notification delivery under load, iOS. ESP32 light
-  sleep (`powersaving on`) with Bitchat links was not considered (ZephyrBLE holds a sleep guard until a link is
-  encrypted; Bitchat links never are). The GCS filter decoder is ported as is from the fork and only tested
-  against filters the test builds itself, not against filters from the apps.
+- **Host tests** (`python3 tests/run.py run` and `python3 tests/run.py run --sanitize`): 201/201 native cases passing
+  (including 46 Bitchat cases). They cover the fork's split and clock-policy tests, v1/v2 decode (including v2 4-byte
+  compressed sizes) and encode against hand-written bytes, the signing preimage, a signed announce checked the way the
+  apps check it (peer ID from the noise key, signature by the announced key), raw and zlib inflate with fixed and
+  dynamic Huffman blocks, the packet ID, full-payload dedup, `bitchat_region` `prefs.json` round-trip, encrypted TLV
+  rejection, and the bridge against a scripted mesh and link: relay delay and timestamp (including cold-boot RTC),
+  filters and echo suppression, long messages in parts, pacing and monotonic TX timestamps, `REQUEST_SYNC` with
+  Android/iOS-compatible 2-byte-length GCS filters and `sinceTimestamp`, clock adoption, fragments, `LEAVE` peer
+  eviction, announces and PING.
+- **Hardware smoke test (Heltec Wireless Stick Lite V3 / ESP32-S3, `heltec_wifi_lora32_v3` + `serial_companion.conf`
+  + `bitchat.conf`)**: verified over CP2102 UART (`DEVICE_QUERY`, `APP_START`, `GET/SET_CUSTOM_VAR` for
+  `bitchat_region` including comma validation, `GET_CHANNEL`) and over BLE from macOS CoreBluetooth (service UUID
+  discovery, ATT MTU 517 / 512 B write, CCCD subscription and delayed signed `ANNOUNCE`, real-time clock adoption from
+  nearby Bitchat peer, `REQUEST_SYNC`, and `PING` → `PONG`).
+- **Not yet hardware-verified**: nRF52840 boards (`rak4631`, `wio_tracker_l1`) on physical hardware, multi-phone
+  load, iOS Bitchat app end-to-end, and ESP32 light sleep (`powersaving on`).

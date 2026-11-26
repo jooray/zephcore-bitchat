@@ -252,14 +252,17 @@ TEST(bitchat_bridge_tx_text, "UNIT-BITCHAT-BRIDGE-005", "A #mesh message reaches
     g_bridge.onMeshChannelMessage(other, NOW_EPOCH, "bob: elsewhere");
     g_bridge.onMeshChannelMessage(ch, NOW_EPOCH, (PHONE + "carol: from a phone").c_str());
     CHECK(g_link.out.size() == 1u);
-    // a long message is split into payloads iOS can verify
+    // a long message is split into payloads iOS can verify, with strictly monotonic timestamps
     std::string longText(250, 'z');
     g_bridge.onMeshChannelMessage(ch, NOW_EPOCH, ("eve: " + longText).c_str());
     CHECK(g_link.out.size() == 4u);
+    uint64_t prevTs = 0;
     for (size_t i = 1; i < 4; i++) {
         CHECK(parse(g_link.out[i], g_msg));
         CHECK(g_msg.payloadLength <= BITCHAT_MAX_PUBLIC_PAYLOAD);
         CHECK(std::string((const char *)g_msg.payload, 12).find("<eve> [") == 0u);
+        CHECK(g_msg.timestamp > prevTs);
+        prevTs = g_msg.timestamp;
         CHECK(verifiedBy(g_msg, g_self.pub_key));
     }
 }
@@ -309,22 +312,77 @@ TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cache
     CHECK(g_link.out[0] == expect);
     advance(0);
     CHECK(g_link.out.size() == 2u && g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE);
-    // a filter holding this packet's ID: N = 1, P = 8, the one value h = id mod 256
+    // Build a real Android/iOS RequestSyncPacket TLV (2-byte BE length, P, M, GR bitstream):
+    // h64 = BE64(SHA-256(packetId16)[0..7]) & 0x7fff_ffff_ffff_ffff; bucket = h64 % M (0 -> 1);
+    // deltas encoded as q=(delta-1)>>P unary ones + 0 + P-bit remainder (delta-1)&((1<<P)-1).
+    auto buildGcsPayload = [](const std::vector<uint64_t>& sortedBuckets, uint8_t p, uint32_t m,
+                              bool withSince = false, uint64_t sinceMs = 0) {
+        std::vector<uint8_t> bits;
+        uint64_t prev = 0;
+        uint64_t mask = (1ULL << p) - 1;
+        for (uint64_t v : sortedBuckets) {
+            uint64_t delta = v - prev;
+            prev = v;
+            uint64_t q = (delta - 1) >> p;
+            uint64_t r = (delta - 1) & mask;
+            for (uint64_t k = 0; k < q; k++) bits.push_back(1);
+            bits.push_back(0);
+            for (int k = p - 1; k >= 0; k--) bits.push_back((uint8_t)((r >> k) & 1));
+        }
+        while (bits.size() % 8 != 0) bits.push_back(0);
+        std::string bs;
+        for (size_t i = 0; i < bits.size(); i += 8) {
+            uint8_t byte = 0;
+            for (int j = 0; j < 8; j++) byte = (uint8_t)((byte << 1) | bits[i + j]);
+            bs.push_back((char)byte);
+        }
+        auto putTlv = [](std::string& out, uint8_t t, const std::string& val) {
+            out.push_back((char)t);
+            out.push_back((char)(val.size() >> 8));
+            out.push_back((char)(val.size() & 0xFF));
+            out.append(val);
+        };
+        std::string out;
+        putTlv(out, 0x01, std::string(1, (char)p));
+        uint8_t mb[4] = {(uint8_t)(m >> 24), (uint8_t)(m >> 16), (uint8_t)(m >> 8), (uint8_t)m};
+        putTlv(out, 0x02, std::string((const char *)mb, 4));
+        putTlv(out, 0x03, bs);
+        if (withSince) {
+            uint8_t sb[8];
+            BitchatProtocol::writeBE64(sb, sinceMs);
+            putTlv(out, 0x05, std::string((const char *)sb, 8));
+        }
+        return out;
+    };
+    auto bucketOf = [](const uint8_t id16[16], uint32_t m) {
+        uint8_t d[32];
+        test_support::sha256Reference(d, id16, 16);
+        uint64_t h64 = BitchatProtocol::readBE64(d) & 0x7FFFFFFFFFFFFFFFULL;
+        uint64_t v = h64 % m;
+        return v == 0 ? 1ULL : v;
+    };
     CHECK(parse(msg, g_msg));
     uint8_t id[16];
     BitchatProtocol::computePacketId(g_msg, id);
-    uint8_t h = id[0];
-    std::string gcs = std::string("\x01\x01\x08\x02\x04\x00\x00\x00\x01\x03\x02", 11);
-    gcs += (char)(h >> 1);
-    gcs += (char)((h & 1) << 7);
+    const uint8_t kP = 10;
+    const uint32_t kM = 4096;
+    uint64_t b = bucketOf(id, kM);
+    // Filter containing another lower bucket plus this packet's bucket
+    std::vector<uint64_t> has = (b > 5) ? std::vector<uint64_t>{3, b} : std::vector<uint64_t>{b, b + 5};
+    std::string gcsHas = buildGcsPayload(has, kP, kM);
     g_link.out.clear();
-    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 3000, gcs, false, BITCHAT_FLAG_HAS_RECIPIENT, g_bridge.getPeerId()));
+    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 3000, gcsHas, false, BITCHAT_FLAG_HAS_RECIPIENT, g_bridge.getPeerId()));
     CHECK(g_link.out.empty());
-    // a filter without it gets the packet
-    gcs[gcs.size() - 2] = (char)((uint8_t)(h + 1) >> 1);
-    gcs[gcs.size() - 1] = (char)(((uint8_t)(h + 1) & 1) << 7);
-    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 4000, gcs, false, BITCHAT_FLAG_HAS_RECIPIENT, 0xFFFFFFFFFFFFFFFFULL));
+    // Filter without this packet's bucket gets the packet
+    uint64_t otherBucket = (b + 1 < kM) ? (b + 1) : 2;
+    std::string gcsMiss = buildGcsPayload({otherBucket}, kP, kM);
+    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 4000, gcsMiss, false, BITCHAT_FLAG_HAS_RECIPIENT, 0xFFFFFFFFFFFFFFFFULL));
     CHECK(g_link.out.size() == 1u && g_link.out[0] == expect);
+    // iOS sinceTimestamp TLV (0x05) skips packets older than the cursor
+    std::string gcsSince = buildGcsPayload({otherBucket}, kP, kM, true, NOW_MS + 1);
+    g_link.out.clear();
+    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 4500, gcsSince, false));
+    CHECK(g_link.out.empty());
     // our own MeshCore relays are cached too, and expire after 5 minutes
     mesh::GroupChannel ch = g_bridge.getMeshChannel();
     g_bridge.onMeshChannelMessage(ch, NOW_EPOCH, "a: mine");
@@ -462,4 +520,41 @@ TEST(bitchat_bridge_links, "UNIT-BITCHAT-BRIDGE-012", "Code points and links are
     CHECK(BitchatBridge::countLinks("see (https://a.b/c) and www.x.y") == 2u);
     CHECK(BitchatBridge::countLinks("bare example.com/path but not a@b.com or v1.2") == 1u);
     CHECK(BitchatBridge::countLinks("HTTP://UPPER.case") == 1u);
+}
+
+TEST(bitchat_bridge_leave_and_cold_ts, "UNIT-BITCHAT-BRIDGE-013", "LEAVE evicts peer nickname and cold RTC does not underflow message timestamps") {
+    setup();
+    g_port.rtc = 100;  // cold boot RTC (< 3600s)
+    Phone phone;
+    write(phone.announce(6, NOW_MS, "carol"));
+    write(phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS, "cold boot msg"));
+    advance(3500);
+    CHECK(g_port.sent.size() == 1u);
+    CHECK(g_port.sent[0].sender == PHONE + "carol");
+    CHECK(g_port.sent[0].ts == NOW_EPOCH);  // preserved plausible phone timestamp, no uint32 underflow
+    // LEAVE evicts cached nickname
+    write(phone.packet(BITCHAT_MSG_LEAVE, 7, NOW_MS + 5000, "", false));
+    write(phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS + 6000, "after leave"));
+    advance(3500);
+    CHECK(g_port.sent.size() == 2u);
+    char hexId[8];
+    snprintf(hexId, sizeof(hexId), "%04X", (unsigned)(phone.peer & 0xFFFF));
+    CHECK(g_port.sent[1].sender == PHONE + std::string(hexId));
+}
+
+TEST(bitchat_bridge_encrypted_tlv_dropped, "UNIT-BITCHAT-BRIDGE-014", "Encrypted TLV message with empty plaintext is dropped instead of relayed blank") {
+    setup();
+    Phone phone;
+    // TLV: flags=0xC0 (isEncrypted | hasChannel), ts(8), idLen=1 'a', senderLen=5 "alice", contentLen=4 "xxxx", chanLen=5 "#mesh"
+    std::vector<uint8_t> tlv = {
+        0xC0,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        1, 'a',
+        5, 'a', 'l', 'i', 'c', 'e',
+        0, 4, 'x', 'x', 'x', 'x',
+        5, '#', 'm', 'e', 's', 'h'
+    };
+    write(phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS + 1000, std::string((const char *)tlv.data(), tlv.size())));
+    advance(3500);
+    CHECK(g_port.sent.empty());
 }

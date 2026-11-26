@@ -103,6 +103,7 @@ protected:
 		def("auto_max", _p->autoadd_max_hops);
 		def("defs_nm", _p->default_scope_name, sizeof(_p->default_scope_name));
 		def("defs_key", (void *)_p->default_scope_key, sizeof(_p->default_scope_key));
+		def("bc_region", _p->bitchat_region, sizeof(_p->bitchat_region));
 		def("pin", _p->ble_pin);
 		def("buzz_q", _p->buzzer_quiet);
 		def("auto_add", _p->autoadd_config);

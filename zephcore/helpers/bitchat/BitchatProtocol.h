@@ -158,13 +158,20 @@ public:
 	/* Find a TLV in an announce payload; returns its value or nullptr */
 	static const uint8_t *findTLV(const uint8_t *payload, size_t len, uint8_t type, uint8_t *outLen);
 
-	/* Inflate [2-byte BE original size][raw deflate, or zlib] into out. Returns the length, -1 on error. */
-	static int inflatePayload(const uint8_t *in, size_t inLen, uint8_t *out, size_t outCap);
+	/* Inflate [original size (2B BE for v1, 4B BE for v2+)][raw deflate, or zlib] into out.
+	 * Returns the length, -1 on error. */
+	static int inflatePayload(const uint8_t *in, size_t inLen, uint8_t *out, size_t outCap,
+				  uint8_t version = BITCHAT_VERSION);
 
 	/* peerID = first 8 bytes of SHA-256(noise static key), little-endian */
 	static uint64_t derivePeerId(const uint8_t noisePublicKey[32]);
 
 	static uint16_t readBE16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+	static uint32_t readBE32(const uint8_t *p)
+	{
+		return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+		       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+	}
 	static uint64_t readBE64(const uint8_t *p)
 	{
 		uint64_t v = 0;

@@ -223,7 +223,8 @@ if(ZEPHCORE_PLATFORM STREQUAL "esp32")
     # without the DRAM opts out with `ble_ota: false` in its zephcore.yml
     # (devdocs/lld/08-connectivity.md, ADR 0011).
     if(ZEPHCORE_BUILD_ROLE STREQUAL "companion" AND SYSBUILD AND NOT BOARD MATCHES "/esp32/"
-       AND NOT ZEPHCORE_BOARD_NO_BLE_OTA)
+       AND NOT ZEPHCORE_BOARD_NO_BLE_OTA
+       AND NOT "bitchat" IN_LIST _user_conf_names)
         zephcore_add_conf(${_zc}/ble_ota.conf)
         message(STATUS "  BLE OTA: auto-enabled (companion, MCUboot)")
     endif()
@@ -231,9 +232,10 @@ if(ZEPHCORE_PLATFORM STREQUAL "esp32")
     # WiFi companion (app over TCP beside BLE and USB) on boards whose
     # zephcore.yml declares `capabilities: wifi: true`: the ones with the RAM
     # for WiFi and BLE together. Companion only; the servers' WiFi is the
-    # uplink / OTA, configured separately.
+    # uplink / OTA, configured separately. Skip for Bitchat builds (DRAM budget).
     if(ZEPHCORE_BUILD_ROLE STREQUAL "companion" AND ZEPHCORE_BOARD_WIFI
-       AND NOT "wifi_companion" IN_LIST _user_conf_names)
+       AND NOT "wifi_companion" IN_LIST _user_conf_names
+       AND NOT "bitchat" IN_LIST _user_conf_names)
         zephcore_add_conf(${_zc}/wifi_companion.conf)
         message(STATUS "  WiFi companion: auto-enabled (board declares wifi)")
     endif()

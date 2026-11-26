@@ -19,15 +19,17 @@ const uint8_t BITCHAT_MESH_CHANNEL_KEY[16] = {
 };
 
 #define BITCHAT_PHONE_PREFIX "\xF0\x9F\x93\xB1"  /* U+1F4F1, marks Bitchat senders on MeshCore */
-#define GCS_TLV_P    0x01
-#define GCS_TLV_N    0x02
-#define GCS_TLV_DATA 0x03
+#define GCS_TLV_P     0x01
+#define GCS_TLV_M     0x02
+#define GCS_TLV_DATA  0x03
+#define GCS_TLV_SINCE 0x05
+#define GCS_MAX_P     32
+#define GCS_MAX_DATA  1024
 
 /* Scratch shared by the bridge's mesh-thread entry points (never re-entered) */
-static BitchatMessage s_rx;           /* packet being processed */
+static BitchatMessage s_msg;          /* packet being received or built */
 static uint8_t s_reassembledRaw[BITCHAT_REASSEMBLY_SIZE];  /* completed fragment set, parsed in loop() */
 static size_t s_reassembledLen;
-static BitchatMessage s_tx;           /* packet being built */
 static uint8_t s_wire[512];           /* encode / signing preimage */
 static char s_nick[64];
 static char s_content[BITCHAT_MAX_PAYLOAD_SIZE + 1];
@@ -41,7 +43,7 @@ BitchatBridge::BitchatBridge(BitchatMeshPort &port, BitchatLink &link, const mes
 	  _bootTimestamp(0), _lastVerifyMs(0), _verifiedOnce(false), _messagesRelayed(0), _duplicatesDropped(0),
 	  _historyHead(0), _partsHead(0), _partsCount(0), _lastPartSentMs(0), _txHead(0), _txCount(0),
 	  _txMsgTokens(TX_MSG_CAPACITY), _txCharTokens(TX_CHAR_CAPACITY), _txLinkTokens(TX_LINK_CAPACITY),
-	  _txLastRefillMs(0), _txDropped(0)
+	  _txLastRefillMs(0), _txDropped(0), _lastTxTimestamp(0)
 {
 	memset(_noisePublicKey, 0, sizeof(_noisePublicKey));
 	memset(&_meshChannel, 0, sizeof(_meshChannel));
@@ -147,17 +149,17 @@ void BitchatBridge::onClientSubscribed()
 void BitchatBridge::onLinkPacket(const uint8_t *data, size_t len)
 {
 	_clientHeard = true;
-	if (!BitchatProtocol::parseMessage(data, len, s_rx)) {
+	if (!BitchatProtocol::parseMessage(data, len, s_msg)) {
 		LOG_DBG("unparseable packet (%u bytes)", (unsigned)len);
 		return;
 	}
-	if (!BitchatProtocol::validateMessage(s_rx)) {
-		LOG_DBG("dropped type 0x%02x", s_rx.type);
+	if (!BitchatProtocol::validateMessage(s_msg)) {
+		LOG_DBG("dropped type 0x%02x", s_msg.type);
 		return;
 	}
 	int frame = BitchatProtocol::frameLength(data, len);
 	size_t rawLen = (frame > 0 && (size_t)frame <= len) ? (size_t)frame : len;
-	processMessage(s_rx, data, rawLen);
+	processMessage(s_msg, data, rawLen);
 	processReassembled();
 }
 
@@ -165,16 +167,16 @@ void BitchatBridge::processReassembled()
 {
 	if (!_hasReassembled) return;
 	_hasReassembled = false;
-	/* Runs after the last fragment's own processing, with s_rx free again. A
+	/* Runs after the last fragment's own processing, with s_msg free again. A
 	 * reassembled fragment is not reassembled further. */
-	if (!BitchatProtocol::parseMessage(s_reassembledRaw, s_reassembledLen, s_rx) ||
-	    !BitchatProtocol::validateMessage(s_rx) ||
-	    s_rx.type == BITCHAT_MSG_FRAGMENT || s_rx.type == BITCHAT_MSG_FRAGMENT_NEW) {
+	if (!BitchatProtocol::parseMessage(s_reassembledRaw, s_reassembledLen, s_msg) ||
+	    !BitchatProtocol::validateMessage(s_msg) ||
+	    s_msg.type == BITCHAT_MSG_FRAGMENT || s_msg.type == BITCHAT_MSG_FRAGMENT_NEW) {
 		return;
 	}
 	int frame = BitchatProtocol::frameLength(s_reassembledRaw, s_reassembledLen);
 	if (frame > 0 && (size_t)frame < s_reassembledLen) s_reassembledLen = (size_t)frame;
-	processMessage(s_rx, s_reassembledRaw, s_reassembledLen);
+	processMessage(s_msg, s_reassembledRaw, s_reassembledLen);
 }
 
 void BitchatBridge::processMessage(const BitchatMessage &msg, const uint8_t *raw, size_t rawLen)
@@ -196,6 +198,9 @@ void BitchatBridge::processMessage(const BitchatMessage &msg, const uint8_t *raw
 		break;
 	case BITCHAT_MSG_ANNOUNCE:
 		handleAnnounce(msg);
+		break;
+	case BITCHAT_MSG_LEAVE:
+		evictPeer(msg.getSenderId64());
 		break;
 	case BITCHAT_MSG_PING:
 		sendPong(msg);
@@ -256,21 +261,25 @@ bool BitchatBridge::parseMessageTLV(const uint8_t *payload, size_t len, char *ni
 
 	const bool skip[3] = {hasOriginalSender, hasRecipientNickname, hasSenderPeerID};
 	for (int i = 0; i < 3; i++) {
-		if (skip[i] && off < len) {
+		if (skip[i]) {
+			if (off >= len) return false;
 			uint8_t l = payload[off++];
 			if (off + l > len) return false;
 			off += l;
 		}
 	}
-	if (hasMentions && off < len) {
+	if (hasMentions) {
+		if (off >= len) return false;
 		uint8_t count = payload[off++];
-		for (uint8_t i = 0; i < count && off < len; i++) {
+		for (uint8_t i = 0; i < count; i++) {
+			if (off >= len) return false;
 			uint8_t l = payload[off++];
 			if (off + l > len) return false;
 			off += l;
 		}
 	}
-	if (hasChannel && off < len) {
+	if (hasChannel) {
+		if (off >= len) return false;
 		uint8_t l = payload[off++];
 		if (off + l > len) return false;
 		n = l < channelCap ? l : channelCap - 1;
@@ -300,8 +309,8 @@ void BitchatBridge::handleChannelText(const BitchatMessage &msg, const uint8_t *
 
 	const char *chan = s_channel[0] == '#' ? s_channel + 1 : s_channel;
 	if (strcmp(chan, "mesh") != 0) return;
-	/* The outer HAS_RECIPIENT on plain text is signing detail; a TLV DM is not bridged */
-	if (parsedAsTlv && msg.hasRecipient()) return;
+	/* Drop encrypted or empty TLV messages rather than relaying a blank line */
+	if (parsedAsTlv && (msg.hasRecipient() || s_content[0] == '\0')) return;
 	/* "<name> text" is a MeshCore message another bridge relayed: do not echo it back */
 	if (s_content[0] == '<') {
 		const char *close = strchr(s_content, '>');
@@ -445,10 +454,15 @@ void BitchatBridge::processPendingParts()
 void BitchatBridge::sendSingleToMesh(const char *nick, const char *text, uint32_t originalTimestamp)
 {
 	/* The original Bitchat timestamp makes every bridge's packet identical; an implausible
-	 * one (0, > 1 min ahead, > 1 h old) falls back to the current time */
+	 * one (0, > 1 min ahead, > 1 h old) falls back to the current time when the local clock
+	 * is itself plausible. */
 	uint32_t now = _timeSynced ? (uint32_t)(getCurrentTimeMs() / 1000ULL) : _port.rtcNow();
 	uint32_t ts = originalTimestamp;
-	if (ts == 0 || ts > now + 60 || ts < now - 3600) ts = now;
+	if (_timeSynced || isPlausibleEpoch(now)) {
+		if (ts == 0 || ts > now + 60 || (now > 3600 && ts < now - 3600)) ts = now;
+	} else if (!isPlausibleEpoch(ts)) {
+		ts = now;
+	}
 
 	char sender[sizeof(BITCHAT_PHONE_PREFIX " ") + MAX_NICK_LEN];
 	snprintf(sender, sizeof(sender), BITCHAT_PHONE_PREFIX " %s", nick);
@@ -480,14 +494,15 @@ void BitchatBridge::handleAnnounce(const BitchatMessage &msg)
 
 void BitchatBridge::sendPong(const BitchatMessage &ping)
 {
-	s_tx.clear();
-	s_tx.type = BITCHAT_MSG_PONG;
-	s_tx.ttl = 1;
-	s_tx.timestamp = getCurrentTimeMs();
-	s_tx.flags = BITCHAT_FLAG_HAS_RECIPIENT;
-	s_tx.setSenderId64(_peerId);
-	s_tx.setRecipientId64(ping.getSenderId64());
-	broadcast(s_tx);
+	uint64_t recipient = ping.getSenderId64();
+	s_msg.clear();
+	s_msg.type = BITCHAT_MSG_PONG;
+	s_msg.ttl = 1;
+	s_msg.timestamp = getCurrentTimeMs();
+	s_msg.flags = BITCHAT_FLAG_HAS_RECIPIENT;
+	s_msg.setSenderId64(_peerId);
+	s_msg.setRecipientId64(recipient);
+	broadcast(s_msg);
 }
 
 void BitchatBridge::cachePeer(uint64_t peerId, const char *nickname)
@@ -515,6 +530,16 @@ void BitchatBridge::cachePeer(uint64_t peerId, const char *nickname)
 	p.valid = true;
 }
 
+void BitchatBridge::evictPeer(uint64_t peerId)
+{
+	for (size_t i = 0; i < sizeof(_peers) / sizeof(_peers[0]); i++) {
+		if (_peers[i].valid && _peers[i].peerId == peerId) {
+			_peers[i].valid = false;
+			return;
+		}
+	}
+}
+
 const char *BitchatBridge::lookupPeerNickname(uint64_t peerId)
 {
 	for (size_t i = 0; i < sizeof(_peers) / sizeof(_peers[0]); i++) {
@@ -533,6 +558,7 @@ void BitchatBridge::addToHistory(const BitchatMessage &msg, const uint8_t *raw, 
 	}
 	CachedPacket &c = _history[_historyHead];
 	BitchatProtocol::computePacketId(msg, c.packetId);
+	c.timestamp = msg.timestamp;
 	memcpy(c.wire, raw, rawLen);
 	c.len = (uint16_t)rawLen;
 	c.addedMs = nowMs();
@@ -550,59 +576,69 @@ void BitchatBridge::expireHistory(uint32_t now)
 
 bool BitchatBridge::parseGCSFilter(const uint8_t *payload, size_t len, GCSFilter &out)
 {
-	out = GCSFilter{0, 0, 0, nullptr, 0};
+	/* RequestSyncPacket TLV: [type:1][length:2 BE][value]
+	 * 0x01: P (1B, 1..32), 0x02: M (4B BE, > 1), 0x03: bitstream, 0x05: sinceTimestamp (8B BE). */
+	out = GCSFilter{0, 0, nullptr, 0, 0, false};
 	if (payload == nullptr || len < 3) return false;
-	bool hasP = false, hasN = false, hasData = false;
+	bool hasP = false, hasM = false, hasData = false;
 	size_t off = 0;
-	while (off + 2 <= len) {
+	while (off + 3 <= len) {
 		uint8_t type = payload[off++];
-		uint8_t l = payload[off++];
-		if (off + l > len) break;
-		if (type == GCS_TLV_P && l >= 1) {
+		uint16_t l = BitchatProtocol::readBE16(&payload[off]);
+		off += 2;
+		if (off + l > len) return false;
+		if (type == GCS_TLV_P && l == 1) {
 			out.p = payload[off];
 			hasP = true;
-		} else if (type == GCS_TLV_N && l >= 4) {
-			out.n = ((uint32_t)payload[off] << 24) | ((uint32_t)payload[off + 1] << 16) |
-				((uint32_t)payload[off + 2] << 8) | payload[off + 3];
-			hasN = true;
+		} else if (type == GCS_TLV_M && l == 4) {
+			out.m = BitchatProtocol::readBE32(&payload[off]);
+			hasM = true;
 		} else if (type == GCS_TLV_DATA) {
+			if (l > GCS_MAX_DATA) return false;
 			out.data = &payload[off];
 			out.dataLen = l;
 			hasData = true;
+		} else if (type == GCS_TLV_SINCE && l == 8) {
+			out.sinceTimestamp = BitchatProtocol::readBE64(&payload[off]);
+			out.hasSince = true;
 		}
 		off += l;
 	}
-	if (hasP && hasN && out.p < 32) out.m = out.n << out.p;
-	return hasP && hasN && hasData && out.n > 0;
+	return hasP && hasM && hasData && out.p >= 1 && out.p <= GCS_MAX_P && out.m > 1;
 }
 
 bool BitchatBridge::GCSFilter::mightContain(const uint8_t *packetId16) const
 {
-	if (data == nullptr || dataLen == 0 || n == 0 || m == 0) return false;
-	uint64_t h64 = BitchatMessage::readLE64(packetId16);
-	uint32_t h = (uint32_t)(h64 % m);
+	if (data == nullptr || p < 1 || p > GCS_MAX_P || m <= 1) return false;
+	uint8_t digest[8];
+	mesh::Utils::sha256(digest, sizeof(digest), packetId16, 16);
+	uint64_t h64 = BitchatProtocol::readBE64(digest) & 0x7FFFFFFFFFFFFFFFULL;
+	uint64_t target = h64 % (uint64_t)m;
+	if (target == 0) target = 1;
 
 	size_t bit = 0;
-	uint32_t current = 0;
-	for (uint32_t i = 0; i < n; i++) {
-		uint32_t q = 0;
+	size_t totalBits = dataLen * 8;
+	uint64_t acc = 0;
+	while (bit < totalBits) {
+		uint64_t q = 0;
 		for (;;) {
-			if (bit / 8 >= dataLen) return false;
-			int b = (data[bit / 8] >> (7 - bit % 8)) & 1;
+			if (bit >= totalBits) return false;
+			int b = (data[bit / 8] >> (7 - (bit % 8))) & 1;
 			bit++;
 			if (b == 0) break;
 			if (++q > m) return false;
 		}
-		if (bit / 8 + (p + 7) / 8 > dataLen && p > 0) return false;
-		uint32_t r = 0;
+		if (bit + p > totalBits) return false;
+		uint64_t r = 0;
 		for (uint8_t k = 0; k < p; k++) {
-			if (bit / 8 >= dataLen) return false;
-			r = (r << 1) | ((data[bit / 8] >> (7 - bit % 8)) & 1);
+			r = (r << 1) | ((uint64_t)(data[bit / 8] >> (7 - (bit % 8))) & 1ULL);
 			bit++;
 		}
-		current += (q << p) | r;
-		if (current == h) return true;
-		if (current > h) return false;
+		uint64_t x = (q << p) + r + 1;
+		acc += x;
+		if (acc >= (uint64_t)m) return false;
+		if (acc == target) return true;
+		if (acc > target) return false;
 	}
 	return false;
 }
@@ -615,21 +651,25 @@ void BitchatBridge::handleRequestSync(const BitchatMessage &msg)
 		if (to != _peerId && to != 0xFFFFFFFFFFFFFFFFULL) return;
 	}
 
+	uint32_t now = nowMs();
 	GCSFilter filter;
 	bool hasFilter = parseGCSFilter(msg.payload, msg.payloadLength, filter);
-	expireHistory(nowMs());
+	expireHistory(now);
 
 	/* Cached packets go back with TTL 0, as the apps' GossipSyncManager does. The
 	 * link has no per-connection send: every subscriber gets them. */
 	for (size_t i = 0; i < BITCHAT_HISTORY_SLOTS; i++) {
 		CachedPacket &c = _history[i];
 		if (c.len == 0) continue;
+		if (hasFilter && filter.hasSince && c.timestamp < filter.sinceTimestamp) continue;
 		if (hasFilter && filter.mightContain(c.packetId)) continue;
 		memcpy(s_wire, c.wire, c.len);
 		s_wire[2] = 0;
 		_link.broadcast(s_wire, c.len);
 	}
-	_pendingAnnounce = true;
+	if (_lastAnnounceMs == 0 || (uint32_t)(now - _lastAnnounceMs) >= 2000) {
+		_pendingAnnounce = true;
+	}
 }
 
 /* ========== fragments ========== */
@@ -853,22 +893,27 @@ void BitchatBridge::processOutboundQueue()
 
 void BitchatBridge::sendTextToBitchat(const char *text)
 {
-	/* The timestamp is taken at release: the apps run their buckets on message time */
-	s_tx.clear();
-	s_tx.type = BITCHAT_MSG_MESSAGE;
-	s_tx.ttl = DEFAULT_TTL;
-	s_tx.timestamp = getCurrentTimeMs();
-	s_tx.setSenderId64(_peerId);
-	size_t len = BitchatTextSplitter::utf8Floor(text, strlen(text), BITCHAT_MAX_PUBLIC_PAYLOAD);
-	memcpy(s_tx.payload, text, len);
-	s_tx.payloadLength = (uint16_t)len;
-	s_tx.wirePayloadLength = (uint16_t)len;
-	signMessage(s_tx);
+	/* The timestamp is taken at release: the apps run their buckets on message time.
+	 * Keep it strictly monotonic so multi-part chunks sent within one RTC second stay ordered. */
+	uint64_t ts = getCurrentTimeMs();
+	if (ts <= _lastTxTimestamp) ts = _lastTxTimestamp + 1;
+	_lastTxTimestamp = ts;
 
-	size_t wireLen = BitchatProtocol::serializeMessage(s_tx, s_wire, sizeof(s_wire));
-	addToHistory(s_tx, s_wire, wireLen);
+	s_msg.clear();
+	s_msg.type = BITCHAT_MSG_MESSAGE;
+	s_msg.ttl = DEFAULT_TTL;
+	s_msg.timestamp = ts;
+	s_msg.setSenderId64(_peerId);
+	size_t len = BitchatTextSplitter::utf8Floor(text, strlen(text), BITCHAT_MAX_PUBLIC_PAYLOAD);
+	memcpy(s_msg.payload, text, len);
+	s_msg.payloadLength = (uint16_t)len;
+	s_msg.wirePayloadLength = (uint16_t)len;
+	signMessage(s_msg);
+
+	size_t wireLen = BitchatProtocol::serializeMessage(s_msg, s_wire, sizeof(s_wire));
+	addToHistory(s_msg, s_wire, wireLen);
 	/* Seen before it goes out, so a copy synced back from a phone is not relayed to LoRa */
-	_dupCache.addMessage(s_tx);
+	_dupCache.addMessage(s_msg);
 	_link.broadcast(s_wire, wireLen);
 }
 
@@ -988,9 +1033,9 @@ bool BitchatBridge::broadcast(const BitchatMessage &msg)
 
 void BitchatBridge::sendAnnounce()
 {
-	s_tx.clear();
-	BitchatProtocol::createAnnounce(s_tx, _peerId, _nodeName, _noisePublicKey, _identity.pub_key,
+	s_msg.clear();
+	BitchatProtocol::createAnnounce(s_msg, _peerId, _nodeName, _noisePublicKey, _identity.pub_key,
 					getCurrentTimeMs(), DEFAULT_TTL);
-	signMessage(s_tx);
-	broadcast(s_tx);
+	signMessage(s_msg);
+	broadcast(s_msg);
 }

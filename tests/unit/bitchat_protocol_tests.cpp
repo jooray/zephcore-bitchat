@@ -225,10 +225,30 @@ TEST(bitchat_inflate, "UNIT-BITCHAT-006", "Compressed payloads inflate: fixed an
     CHECK(BitchatProtocol::parseMessage(p.data(), p.size(), g_msg));
     CHECK(std::string((const char *)g_msg.payload, g_msg.payloadLength) == dyn);
 
-    // corrupt stream, and an original size beyond the payload buffer
+    // v2 compressed packet: 4-byte payload length AND 4-byte original size prefix
+    {
+        auto stream = hex(kFixedRaw);
+        std::vector<uint8_t> v2 = hex(std::string("020207") + kTs + "04");
+        uint32_t plen = (uint32_t)(4 + stream.size());
+        v2.push_back((uint8_t)(plen >> 24)); v2.push_back((uint8_t)(plen >> 16));
+        v2.push_back((uint8_t)(plen >> 8));  v2.push_back((uint8_t)plen);
+        for (int i = 1; i <= 8; i++) v2.push_back((uint8_t)i);
+        uint32_t orig = (uint32_t)text.size();
+        v2.push_back((uint8_t)(orig >> 24)); v2.push_back((uint8_t)(orig >> 16));
+        v2.push_back((uint8_t)(orig >> 8));  v2.push_back((uint8_t)orig);
+        v2.insert(v2.end(), stream.begin(), stream.end());
+        CHECK(BitchatProtocol::frameLength(v2.data(), v2.size()) == (int)v2.size());
+        CHECK(BitchatProtocol::parseMessage(v2.data(), v2.size(), g_msg));
+        CHECK(g_msg.version == 2 && !g_msg.isCompressed());
+        CHECK(std::string((const char *)g_msg.payload, g_msg.payloadLength) == text);
+    }
+
+    // corrupt stream, mismatched declared size, and an original size beyond the payload buffer
     auto bad = hex(kDynamicRaw);
     bad.resize(bad.size() / 2);
     p = compressedPacket(dyn.size(), bad);
+    CHECK(!BitchatProtocol::parseMessage(p.data(), p.size(), g_msg));
+    p = compressedPacket(text.size() + 1, hex(kFixedRaw));
     CHECK(!BitchatProtocol::parseMessage(p.data(), p.size(), g_msg));
     p = compressedPacket(BITCHAT_MAX_PAYLOAD_SIZE + 1, hex(kFixedRaw));
     CHECK(!BitchatProtocol::parseMessage(p.data(), p.size(), g_msg));
@@ -277,6 +297,19 @@ TEST(bitchat_dedup, "UNIT-BITCHAT-009", "Duplicate cache matches the same packet
     CHECK(!cache.isDuplicate(g_msg));
     g_msg.timestamp -= 3000;
     CHECK(cache.isDuplicate(g_msg));
+    // two distinct messages sharing the first 16 payload bytes and length in the same second do not collide
+    BitchatMessage a, b;
+    a.clear(); b.clear();
+    a.type = b.type = BITCHAT_MSG_MESSAGE;
+    a.senderId[0] = b.senderId[0] = 7;
+    a.timestamp = b.timestamp = 1700000000000ULL;
+    const char *pa = "<VeryLongSenderName> [1/2] first";
+    const char *pb = "<VeryLongSenderName> [2/2] secnd";
+    memcpy(a.payload, pa, strlen(pa)); a.payloadLength = (uint16_t)strlen(pa);
+    memcpy(b.payload, pb, strlen(pb)); b.payloadLength = (uint16_t)strlen(pb);
+    CHECK(!cache.isDuplicate(a));
+    CHECK(!cache.isDuplicate(b));
+    CHECK(cache.isDuplicate(b));
     for (int i = 0; i < BITCHAT_DUPLICATE_CACHE_SIZE; i++) {  // ...and the ring evicts after 100
         g_msg2.clear();
         g_msg2.senderId[0] = 10;

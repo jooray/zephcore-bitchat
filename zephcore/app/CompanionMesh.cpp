@@ -190,6 +190,31 @@ void CompanionMesh::sendFloodScoped(const mesh::GroupChannel &channel, mesh::Pac
 	sendFloodScopedDefault(pkt, delay_millis);
 }
 
+#ifdef CONFIG_ZEPHCORE_BITCHAT
+bool CompanionMesh::sendBitchatGroupMessage(uint32_t timestamp, mesh::GroupChannel &channel,
+					    const char *sender, const char *text)
+{
+	if (prefs.bitchat_region[0] == '\0') {
+		return sendGroupMessage(timestamp, channel, sender, text, (int)strlen(text));
+	}
+	char region[32];
+	if (prefs.bitchat_region[0] == '#') {
+		snprintf(region, sizeof(region), "%s", prefs.bitchat_region);
+	} else {
+		snprintf(region, sizeof(region), "#%s", prefs.bitchat_region);
+	}
+	TransportKey saved_scope = _send_scope;
+	bool saved_unscoped = _send_scope_force_unscoped;
+	mesh::Utils::sha256(_send_scope.key, sizeof(_send_scope.key),
+			    (const uint8_t *)region, (int)strlen(region));
+	_send_scope_force_unscoped = false;
+	bool ok = sendGroupMessage(timestamp, channel, sender, text, (int)strlen(text));
+	_send_scope = saved_scope;
+	_send_scope_force_unscoped = saved_unscoped;
+	return ok;
+}
+#endif
+
 bool CompanionMesh::sendSelfAdvert(bool flood)
 {
 	mesh::Packet *adv;
@@ -1080,6 +1105,29 @@ void CompanionMesh::onSendTimeout()
 	// Message send timed out - could notify UI
 }
 
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+int CompanionMesh::searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel dest[], int max_matches)
+{
+	int n = BaseChatMesh::searchChannelsByHash(hash, dest, max_matches);
+	if (_bitchat != nullptr && n < max_matches) {
+		const mesh::GroupChannel &mc = _bitchat->getMeshChannel();
+		if (mc.hash[0] == hash[0]) {
+			bool found = false;
+			for (int i = 0; i < n; i++) {
+				if (memcmp(dest[i].secret, mc.secret, sizeof(mc.secret)) == 0) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				dest[n++] = mc;
+			}
+		}
+	}
+	return n;
+}
+#endif
+
 void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt,
 	uint32_t timestamp, const char *text)
 {
@@ -1089,6 +1137,13 @@ void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh
 		_bitchat->onMeshChannelMessage(channel, timestamp, text);
 	}
 #endif
+
+	// Skip companion offline queue if this channel was only decrypted for the bridge
+	int found_idx = findChannelIdx(channel);
+	if (found_idx < 0) {
+		return;
+	}
+	uint8_t channel_idx = (uint8_t)found_idx;
 
 	// Build incoming channel message frame
 	uint8_t frame[MAX_FRAME_SIZE];
@@ -1106,7 +1161,6 @@ void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh
 	}
 
 	// channel index
-	uint8_t channel_idx = findChannelIdx(channel);
 	frame[i++] = channel_idx;
 
 	uint8_t path_len = (pkt && pkt->isRouteFlood()) ? pkt->path_len : OUT_PATH_UNKNOWN;
@@ -1145,6 +1199,10 @@ void CompanionMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh
 void CompanionMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt,
 	uint16_t data_type, const uint8_t *data, size_t data_len)
 {
+	int found_idx = findChannelIdx(channel);
+	if (found_idx < 0) {
+		return;
+	}
 	if (data_len > MAX_CHANNEL_DATA_LENGTH) {
 		LOG_WRN("onChannelDataRecv: dropping payload_len=%d exceeds frame limit=%d",
 			(int)data_len, (int)MAX_CHANNEL_DATA_LENGTH);
@@ -1158,7 +1216,7 @@ void CompanionMesh::onChannelDataRecv(const mesh::GroupChannel &channel, mesh::P
 	frame[i++] = 0;  // reserved1
 	frame[i++] = 0;  // reserved2
 
-	uint8_t channel_idx = findChannelIdx(channel);
+	uint8_t channel_idx = (uint8_t)found_idx;
 	frame[i++] = channel_idx;
 	frame[i++] = (pkt && pkt->isRouteFlood()) ? pkt->path_len : OUT_PATH_UNKNOWN;
 	frame[i++] = (uint8_t)(data_type & 0xFF);
@@ -3117,7 +3175,7 @@ bool CompanionMesh::handleCmdGetCustomVars(const uint8_t *data, size_t len)
 {
 	// Return GPS and sensor settings as comma-separated key:value pairs
 	// Format: [PACKET_CUSTOM_VARS][key1:val1,key2:val2,...]
-	uint8_t rsp[64];
+	uint8_t rsp[128];
 	char *dp = (char *)&rsp[1];
 	char *const rsp_end = (char *)&rsp[sizeof(rsp)];
 	rsp[0] = PACKET_CUSTOM_VARS;
@@ -3162,8 +3220,23 @@ bool CompanionMesh::handleCmdGetCustomVars(const uint8_t *data, size_t len)
 				 prefs.meshtimesync ? 1 : 0);
 		if (n > 0 && (size_t)n < remaining) {
 			dp += n;
+			first = false;
 		}
 	}
+#ifdef CONFIG_ZEPHCORE_BITCHAT
+	{
+		size_t remaining = (size_t)(rsp_end - dp);
+		if (!first && remaining > 0) {
+			*dp++ = ',';
+			remaining--;
+		}
+		int n = snprintf(dp, remaining, "bitchat_region:%s", prefs.bitchat_region);
+		if (n > 0 && (size_t)n < remaining) {
+			dp += n;
+			first = false;
+		}
+	}
+#endif
 	// Note: Environment sensors are auto-detected, no settings needed
 
 	writeFrame(rsp, (size_t)(dp - (char *)rsp));
@@ -3207,6 +3280,17 @@ bool CompanionMesh::handleCmdSetCustomVar(const uint8_t *data, size_t len)
 				prefs.meshtimesync = (val[0] == '1') ? 1 : 0;
 				_store->savePrefs(prefs);
 				writeOKFrame();
+#ifdef CONFIG_ZEPHCORE_BITCHAT
+			} else if (strcmp(key, "bitchat_region") == 0) {
+				if (strlen(val) < sizeof(prefs.bitchat_region) &&
+				    strchr(val, ',') == nullptr && strchr(val, ':') == nullptr) {
+					strcpy(prefs.bitchat_region, val);
+					_store->savePrefs(prefs);
+					writeOKFrame();
+				} else {
+					writeErrFrame(ERR_ILLEGAL_ARG);
+				}
+#endif
 			} else {
 				writeErrFrame(ERR_ILLEGAL_ARG);
 			}

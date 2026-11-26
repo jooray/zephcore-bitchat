@@ -121,6 +121,12 @@ public:
 	void setCLICallback(CompanionCLICallback cb) { _cli_exec_cb = cb; }
 	/* #mesh channel messages are also handed to the Bitchat bridge */
 	void initBitchat(BitchatBridge *bridge) { _bitchat = bridge; }
+#ifdef CONFIG_ZEPHCORE_BITCHAT
+	/* Sends a Bitchat-relayed #mesh message scoped to prefs.bitchat_region when set,
+	 * otherwise falling back to the companion's normal flood scope. */
+	bool sendBitchatGroupMessage(uint32_t timestamp, mesh::GroupChannel &channel,
+				     const char *sender, const char *text);
+#endif
 
 	/* The companion CLI (upstream MyMesh::handleCommand). Front-ends: the app's
 	 * CMD_RUN_CLI_COMMAND, the USB text console and the v-contact chat (all
@@ -233,6 +239,9 @@ protected:
 	void onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp, const char *text) override;
 	void onChannelDataRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint16_t data_type,
 		const uint8_t *data, size_t data_len) override;
+#if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
+	int searchChannelsByHash(const uint8_t *hash, mesh::GroupChannel channels[], int max_matches) override;
+#endif
 	uint8_t onContactRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data, uint8_t len, uint8_t *reply) override;
 	void onContactResponse(const ContactInfo &contact, const uint8_t *data, uint8_t len) override;
 
