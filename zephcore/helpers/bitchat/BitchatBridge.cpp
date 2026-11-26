@@ -657,7 +657,10 @@ void BitchatBridge::handleRequestSync(const BitchatMessage &msg)
 	expireHistory(now);
 
 	/* Cached packets go back with TTL 0, as the apps' GossipSyncManager does. The
-	 * link has no per-connection send: every subscriber gets them. */
+	 * link has no per-connection send: every subscriber gets them. Send our own
+	 * ANNOUNCE AFTER the loop (sendAnnounce reuses s_msg, which backs msg/filter)
+	 * at TTL 0 (SYNC_TTL_HOPS) — TTL 7 would re-trigger Android's
+	 * DirectLinkAnnouncementPolicy -> scheduleInitialSyncToPeer() loop. */
 	for (size_t i = 0; i < BITCHAT_HISTORY_SLOTS; i++) {
 		CachedPacket &c = _history[i];
 		if (c.len == 0) continue;
@@ -667,9 +670,7 @@ void BitchatBridge::handleRequestSync(const BitchatMessage &msg)
 		s_wire[2] = 0;
 		_link.broadcast(s_wire, c.len);
 	}
-	if (_lastAnnounceMs == 0 || (uint32_t)(now - _lastAnnounceMs) >= 2000) {
-		_pendingAnnounce = true;
-	}
+	sendAnnounce(0);
 }
 
 /* ========== fragments ========== */
@@ -1031,11 +1032,11 @@ bool BitchatBridge::broadcast(const BitchatMessage &msg)
 	return len > 0 && _link.broadcast(s_wire, len);
 }
 
-void BitchatBridge::sendAnnounce()
+void BitchatBridge::sendAnnounce(uint8_t ttl)
 {
 	s_msg.clear();
 	BitchatProtocol::createAnnounce(s_msg, _peerId, _nodeName, _noisePublicKey, _identity.pub_key,
-					getCurrentTimeMs(), DEFAULT_TTL);
+					getCurrentTimeMs(), ttl);
 	signMessage(s_msg);
 	broadcast(s_msg);
 }

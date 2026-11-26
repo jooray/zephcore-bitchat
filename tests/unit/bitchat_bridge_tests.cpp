@@ -306,12 +306,13 @@ TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cache
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 1000, "", false, BITCHAT_FLAG_HAS_RECIPIENT, 0x42));
     CHECK(g_link.out.empty());  // addressed to another peer
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 2000, "", false));
-    CHECK(g_link.out.size() == 1u);
+    // Sync reply sends cached messages plus our ANNOUNCE at TTL 0 (SYNC_TTL_HOPS, so
+    // Android does not re-trigger DirectLinkAnnouncementPolicy -> REQUEST_SYNC ping-pong).
+    CHECK(g_link.out.size() == 2u);
     auto expect = msg;
     expect[2] = 0;
     CHECK(g_link.out[0] == expect);
-    advance(0);
-    CHECK(g_link.out.size() == 2u && g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE);
+    CHECK(g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE && g_link.out[1][2] == 0);
     // Build a real Android/iOS RequestSyncPacket TLV (2-byte BE length, P, M, GR bitstream):
     // h64 = BE64(SHA-256(packetId16)[0..7]) & 0x7fff_ffff_ffff_ffff; bucket = h64 % M (0 -> 1);
     // deltas encoded as q=(delta-1)>>P unary ones + 0 + P-bit remainder (delta-1)&((1<<P)-1).
@@ -372,24 +373,25 @@ TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cache
     std::string gcsHas = buildGcsPayload(has, kP, kM);
     g_link.out.clear();
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 3000, gcsHas, false, BITCHAT_FLAG_HAS_RECIPIENT, g_bridge.getPeerId()));
-    CHECK(g_link.out.empty());
+    CHECK(g_link.out.size() == 1u && g_link.out[0][1] == BITCHAT_MSG_ANNOUNCE && g_link.out[0][2] == 0);
     // Filter without this packet's bucket gets the packet
     uint64_t otherBucket = (b + 1 < kM) ? (b + 1) : 2;
     std::string gcsMiss = buildGcsPayload({otherBucket}, kP, kM);
+    g_link.out.clear();
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 4000, gcsMiss, false, BITCHAT_FLAG_HAS_RECIPIENT, 0xFFFFFFFFFFFFFFFFULL));
-    CHECK(g_link.out.size() == 1u && g_link.out[0] == expect);
+    CHECK(g_link.out.size() == 2u && g_link.out[0] == expect && g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE);
     // iOS sinceTimestamp TLV (0x05) skips packets older than the cursor
     std::string gcsSince = buildGcsPayload({otherBucket}, kP, kM, true, NOW_MS + 1);
     g_link.out.clear();
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 4500, gcsSince, false));
-    CHECK(g_link.out.empty());
+    CHECK(g_link.out.size() == 1u && g_link.out[0][1] == BITCHAT_MSG_ANNOUNCE);
     // our own MeshCore relays are cached too, and expire after 5 minutes
     mesh::GroupChannel ch = g_bridge.getMeshChannel();
     g_bridge.onMeshChannelMessage(ch, NOW_EPOCH, "a: mine");
     g_port.uptime += 300001;
     g_link.out.clear();
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 5000, "", false));
-    CHECK(g_link.out.empty());
+    CHECK(g_link.out.size() == 1u && g_link.out[0][1] == BITCHAT_MSG_ANNOUNCE);
 }
 
 TEST(bitchat_bridge_clock_untrusted, "UNIT-BITCHAT-BRIDGE-008", "An implausible clock takes a direct announce and sets the RTC forward") {

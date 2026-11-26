@@ -257,7 +257,7 @@ private:
 	void onDirectAnnounceTime(const BitchatMessage &msg);
 	void adoptTime(uint64_t packetTimestamp, bool verified);
 
-	void sendAnnounce();
+	void sendAnnounce(uint8_t ttl = DEFAULT_TTL);
 	void signMessage(BitchatMessage &msg);
 	bool broadcast(const BitchatMessage &msg);
 };
