@@ -26,6 +26,37 @@
 
 ---
 
+## ZephCore-BitChat: this fork bridges Bitchat phones and the MeshCore LoRa mesh
+
+This is **not** stock ZephCore. It is [jooray's fork](https://github.com/jooray/zephcore-bitchat) that adds a
+**[Bitchat](https://bitchat.app) bridge** to the ZephCore companion firmware. Everything below this box is the
+original ZephCore README and still applies.
+
+**The idea:** almost everyone has a phone with Bluetooth, but Bluetooth reaches tens of metres. MeshCore/LoRa
+reaches kilometres, but needs a dedicated radio. A bridge node does both: Bitchat phones near it talk to it over
+BLE, and it relays the public `#mesh` channel across the LoRa mesh, and back.
+
+```text
+  Bitchat phones  <-- BLE -->  [ bridge node ]  <-- LoRa -->  MeshCore mesh  <-->  MeshCore apps
+  (Android / iOS)              ZephCore-BitChat               (repeaters, companions)
+```
+
+- **How it works:** a Bitchat user writes in the public chat next to the node and the message is heard on
+  `#mesh` across the mesh (as `📱 nick: text`). `#mesh` messages show up in Bitchat. Only the `#mesh` channel is
+  bridged, and `bitchat_region` can scope it to a MeshCore region so it does not flood globally.
+- **Why on Zephyr:** static memory, no heap in the packet path, one BLE stack for nRF52840, ESP32-S3 and nRF54L15.
+- **Connecting:** Bluetooth belongs to Bitchat, so the MeshCore app connects to the node over USB (or UART).
+- **Get it:** [release v0.9-zephcore-bitchat](https://github.com/jooray/zephcore-bitchat/releases/tag/v0.9-zephcore-bitchat)
+  (35 board targets). Details, limits and the protocol baseline are in [docs/bitchat-bridge.md](docs/bitchat-bridge.md).
+- **Prefer Arduino/PlatformIO firmware?** The same bridge for the original MeshCore firmware lives in
+  **[MeshCore-BitChat](https://github.com/jooray/MeshCore-BitChat)** ([release v0.9-bitchat](https://github.com/jooray/MeshCore-BitChat/releases/tag/v0.9-bitchat)).
+- **More:** [project page](https://cypherpunk.today/meshcore-bitchat/) · [Support the project](https://hackyourself.io/support/s/meshcore-bitchat?lang=en&ref=web)
+
+Status: v0.9, experimental. Verified end to end on a Heltec Wireless Stick Lite V3 with the Android app and
+`bitchat-cli`; other boards are build- and host-test-verified only.
+
+---
+
 ZephCore is firmware for [MeshCore](https://github.com/meshcore-dev/MeshCore/) LoRa mesh nodes. It talks to
 the same mesh, pairs with the same MeshCore apps and answers the same CLI commands as the original firmware.
 What is different is underneath: instead of Arduino, it is built on [Zephyr RTOS](https://zephyrproject.org/).
