@@ -1,5 +1,8 @@
 # AGENTS.md
 
+> **This fork (ZephCore-BitChat):** merging upstream, the Bitchat protocol check, the release boards, release steps
+> and the hardware check are in [docs/MAINTAINING-BITCHAT.md](docs/MAINTAINING-BITCHAT.md).
+
 Rules for AI-assisted contributions to ZephCore. They apply to human contributors too. Read the section of
 `docs/DESIGN.md` (invariants, layer rules) and `docs/ARCHITECTURE.md` (component reference) for the area you
 touch before writing code. Decisions are in `docs/adr/`; the reasoning and measurements behind the build, the core

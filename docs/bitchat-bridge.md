@@ -5,7 +5,9 @@ Bluetooth LE. A Bitchat user posting in the public chat next to the node is hear
 and `#mesh` messages show up in Bitchat. It is a port of the bridge in the Arduino fork
 [MeshCore-BitChat](https://github.com/jooray/MeshCore-BitChat) (`src/helpers/bitchat/`) to ZephCore.
 
-Status: **builds, passes host tests (201/201 + ASan), and verified on Heltec WSL3 (ESP32-S3) hardware.** See [Verification](#verification).
+Status: **builds for all 35 release boards, passes host tests (346/346 + ASan), and verified on Heltec WSL3
+(ESP32-S3) hardware.** See [Verification](#verification). Merging, building and releasing are in
+[MAINTAINING-BITCHAT.md](MAINTAINING-BITCHAT.md).
 
 ## Using it
 
@@ -58,9 +60,11 @@ paced message or announce), so nothing polls. Notifications are queued (8 packet
 
 ## Bitchat protocol baseline
 
-The behavioural spec is the fork's "Bitchat Protocol Baseline" (cross-checked 2026-11-12 against bitchat-android
-v2.2.0 and bitchat iOS v1.8.0). Per the porting brief it was re-verified on 2026-11-18 with no changes; this port did
-not re-check the apps itself. `BITCHAT_MAX_PUBLIC_PAYLOAD` stays **99**.
+The behavioural spec is the fork's "Bitchat Protocol Baseline". Both bridges were last cross-checked on
+**2026-12-21** against `permissionlesstech/bitchat-android` **v2.2.0** and main at `718d26db` (2026-12-21), and
+`permissionlesstech/bitchat` (iOS) **v2.2.3** and main at `2088848b` (2026-12-20); WHITEPAPER.md last changed on
+2026-12-18 (`78c4e509`, now undated and unversioned). The previous check was 2026-11-12 (Android main `14ab73c`,
+iOS v1.8.0 `04995f6`). `BITCHAT_MAX_PUBLIC_PAYLOAD` stays **99**.
 
 | Area | Behaviour (as in the fork unless noted) |
 |------|------------------------------------------|
@@ -69,14 +73,20 @@ not re-check the apps itself. `BITCHAT_MAX_PUBLIC_PAYLOAD` stays **99**.
 | Noise static key | Curve25519 key mapped from the node's Ed25519 identity. No Noise handshake, so no DMs. |
 | Announce TLVs | `0x01` nickname (cut to 13 bytes), `0x02` noise key, `0x03` Ed25519 key. Unknown TLVs skipped. |
 | Signing | Ed25519 over the PKCS#7-padded v1 encoding with TTL 0, the signature omitted and the signature and RSR flags cleared. |
-| iOS signature check | MeshCore → Bitchat payloads are at most 99 bytes (iOS re-compresses 100+ byte payloads before verifying). Announces are at most 83 bytes. |
+| iOS signature check | MeshCore → Bitchat payloads are at most 99 bytes: iOS up to 2.1.1 re-compressed 100+ byte payloads before verifying. iOS 2.1.2 (#2087) verifies over the received bytes, so raising the limit is safe for current apps; it stays at 99 for phones on older iOS. Announces are at most 83 bytes. |
 | Padding | Decoding accepts trailing wire padding; the signing representation is padded. |
 | TTL | Outgoing packets use TTL 7. |
-| Timestamps | Bitchat time, else the RTC if not before the firmware build date, else the build date. Taken only from announces heard directly (TTL 7), after the duplicate check; an untrusted clock takes the first one, otherwise it must be signed by the key it carries with the matching peer ID. ±60 s ignored, later time from one verified peer, earlier only when two verified peers agree within 10 minutes. **ZephCore:** the MeshCore RTC is set only when it was before the build date or set by the bridge, and only forward (the fork also stepped it back). |
+| Timestamps | iOS drops any live packet more than 2 minutes off its clock; Android drops a live announce more than 10 minutes off and (main, #888, unreleased) any packet more than 10 minutes in the future and a public message more than 2 minutes ahead or 6 hours old. Clock source: Bitchat time, else the RTC if not before the firmware build date, else the build date. Taken only from announces heard directly (TTL 7), after the duplicate check; an untrusted clock takes the first one, otherwise it must be signed by the key it carries with the matching peer ID. ±60 s ignored, later time from one verified peer, earlier only when two verified peers agree within 10 minutes. **ZephCore:** the MeshCore RTC is set only when it was before the build date or set by the bridge, and only forward (the fork also stepped it back). |
 | Sender rate | MeshCore → Bitchat is queued and released under the app's buckets with a margin: burst 6 then 1 per 11 s, 18 chars/s, 1 link per 33 s. Each 99-byte part is one queue entry; the queue holds 12 parts (`CONFIG_ZEPHCORE_BITCHAT_TX_QUEUE_SLOTS`; the fork used 12 on nRF52, 32 on ESP32). A message that does not fit whole is dropped. Timestamps are taken at release. |
 | Payload caps | Sent messages are uncompressed and unfragmented, ≤ 99 bytes. |
-| REQUEST_SYNC | Requests for another peer are ignored. Cached packets go back with TTL 0 to every subscribed phone. **ZephCore:** the received wire bytes are replayed, not a re-encoding of the decoded packet (a compressed or v2 packet now reaches the requester as its sender signed it). Packets over 256 bytes are not cached. |
-| Ignored types | `FILE_TRANSFER`, `VOICE_FRAME` (0x29), 0x2A/0x2B, `ANNOUNCE_V2` (0x2C), `VIDEO_FRAME` (0x2D) and unknown types are never bridged. |
+| REQUEST_SYNC | Requests for another peer are ignored. The apps sync in rounds per packet type (TLV `0x04`, a little-endian bitfield of 1 to 8 bytes: bit 0 ANNOUNCE, 1 MESSAGE, 2 LEAVE, 5 FRAGMENT, 7 FILE_TRANSFER, 10 GROUP_MESSAGE); cached messages are replayed only for a round that includes MESSAGE, or a request without the TLV. Cached packets go back with TTL 0 and the request-sync-response flag `0x10` (byte 11, outside the signature; iOS drops a non-RSR packet older than 2 minutes, Android ignores the flag) to every subscribed phone. iOS also drops an RSR packet from a link it did not ask, so a phone that did not request the sync ignores the replay. Every request is answered with a TTL 0 announce. **ZephCore:** the received wire bytes are replayed, not a re-encoding of the decoded packet (a compressed or v2 packet now reaches the requester as its sender signed it). Packets over 256 bytes are not cached. |
+| Ignored types | `FILE_TRANSFER`, `VOICE_FRAME` (0x29), 0x2A/0x2B, `ANNOUNCE_V2` (0x2C), `VIDEO_FRAME` (0x2D) and unknown types are never bridged. The newer `0x04` courier envelope, `0x23` board post, `0x24` prekey bundle, `0x25` private group message, `0x26`/`0x27` ping/pong and `0x28` Nostr carrier are ignored (0x23 to 0x28 fail validation as unknown). |
+| Announce TLVs (apps) | Android now emits capabilities `0x05` and bridge geohash `0x06`; the bridge skips unknown TLVs and sends neither. |
+
+Found in the check of 2026-12-21 and fixed in both bridges: sync replies lacked the RSR flag, so iPhones dropped
+every replayed message older than 2 minutes, and the bridge replayed its messages for every sync round. The new
+future-timestamp bounds need nothing beyond what iOS already required; packet format, type values, signing and
+announce TLVs are unchanged.
 
 ## Differences from the fork
 
@@ -129,14 +139,15 @@ drops SMP/bonding/settings (`CONFIG_BT_SMP=n`, `CONFIG_SETTINGS=n`) and trims ex
 
 ## Verification
 
-- **Host tests** (`python3 tests/run.py run` and `python3 tests/run.py run --sanitize`): 201/201 native cases passing
-  (including 46 Bitchat cases). They cover the fork's split and clock-policy tests, v1/v2 decode (including v2 4-byte
+- **Host tests** (`python3 tests/run.py run` and `python3 tests/run.py run --sanitize`): 346/346 cases passing
+  (including the Bitchat cases `UNIT-BITCHAT-*`). They cover the fork's split and clock-policy tests, v1/v2 decode (including v2 4-byte
   compressed sizes) and encode against hand-written bytes, the signing preimage, a signed announce checked the way the
   apps check it (peer ID from the noise key, signature by the announced key), raw and zlib inflate with fixed and
   dynamic Huffman blocks, the packet ID, full-payload dedup, `bitchat_region` `prefs.json` round-trip, encrypted TLV
   rejection, and the bridge against a scripted mesh and link: relay delay and timestamp (including cold-boot RTC),
   filters and echo suppression, long messages in parts, pacing and monotonic TX timestamps, `REQUEST_SYNC` with
-  Android/iOS-compatible 2-byte-length GCS filters and `sinceTimestamp`, clock adoption, fragments, `LEAVE` peer
+  Android/iOS-compatible 2-byte-length GCS filters and `sinceTimestamp`, the RSR flag on replays (v1 and v2 headers)
+  and per-type sync rounds, clock adoption, fragments, `LEAVE` peer
   eviction, announces and PING.
 - **Hardware smoke test (Heltec Wireless Stick Lite V3 / ESP32-S3, `heltec_wifi_lora32_v3` + `serial_companion.conf`
   + `bitchat.conf`)**: verified over CP2102 UART (`DEVICE_QUERY`, `APP_START`, `GET/SET_CUSTOM_VAR` for

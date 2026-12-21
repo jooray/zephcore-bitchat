@@ -46,14 +46,14 @@ BLE, and it relays the public `#mesh` channel across the LoRa mesh, and back.
   bridged, and `bitchat_region` can scope it to a MeshCore region so it does not flood globally.
 - **Why on Zephyr:** static memory, no heap in the packet path, one BLE stack for nRF52840, ESP32-S3 and nRF54L15.
 - **Connecting:** Bluetooth belongs to Bitchat, so the MeshCore app connects to the node over USB (or UART).
-- **Get it:** [release v0.9-zephcore-bitchat](https://github.com/jooray/zephcore-bitchat/releases/tag/v0.9-zephcore-bitchat)
+- **Get it:** [release v0.10-zephcore-bitchat](https://github.com/jooray/zephcore-bitchat/releases/tag/v0.10-zephcore-bitchat)
   (35 board targets). Details, limits and the protocol baseline are in [docs/bitchat-bridge.md](docs/bitchat-bridge.md).
 - **Prefer Arduino/PlatformIO firmware?** The same bridge for the original MeshCore firmware lives in
-  **[MeshCore-BitChat](https://github.com/jooray/MeshCore-BitChat)** ([release v0.9-bitchat](https://github.com/jooray/MeshCore-BitChat/releases/tag/v0.9-bitchat)).
+  **[MeshCore-BitChat](https://github.com/jooray/MeshCore-BitChat)** ([release v0.10-bitchat](https://github.com/jooray/MeshCore-BitChat/releases/tag/v0.10-bitchat)).
 - **More:** [project page](https://cypherpunk.today/meshcore-bitchat/) · [Support the project](https://hackyourself.io/support/s/meshcore-bitchat?lang=en&ref=web)
 
-Status: v0.9, experimental. Verified end to end on a Heltec Wireless Stick Lite V3 with the Android app and
-`bitchat-cli`; other boards are build- and host-test-verified only.
+Status: v0.10, on ZephCore 1.19.1. Verified end to end on a Heltec Wireless Stick Lite V3 with the Android app
+and `bitchat-cli`. Maintainers: [docs/MAINTAINING-BITCHAT.md](docs/MAINTAINING-BITCHAT.md).
 
 ---
 
