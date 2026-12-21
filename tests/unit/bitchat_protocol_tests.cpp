@@ -318,3 +318,73 @@ TEST(bitchat_dedup, "UNIT-BITCHAT-009", "Duplicate cache matches the same packet
     }
     CHECK(!cache.isDuplicate(g_msg));
 }
+
+// REQUEST_SYNC TLV 0x04 (types bitfield, little-endian), as sent by bitchat-android main
+// (RequestSyncPacket.kt) and iOS (SyncTypeFlags.swift) since 2026-12.
+TEST(bitchat_sync_types_absent, "UNIT-BITCHAT-010", "A REQUEST_SYNC without the types TLV means all types") {
+    // P, M and data only (older apps)
+    const uint8_t req[] = {0x01, 0x00, 0x01, 0x10,
+                           0x02, 0x00, 0x04, 0x00, 0x00, 0x10, 0x00,
+                           0x03, 0x00, 0x01, 0xAA};
+    uint64_t types = 0xDEAD;
+    CHECK(!BitchatProtocol::readRequestSyncTypes(req, sizeof(req), &types));
+}
+
+TEST(bitchat_sync_types_messages, "UNIT-BITCHAT-011", "The ANNOUNCE|MESSAGE sync round is read and covers messages") {
+    // ANNOUNCE | MESSAGE = bits 0 and 1, one byte; sinceTimestamp after it
+    const uint8_t req[] = {0x01, 0x00, 0x01, 0x10,
+                           0x04, 0x00, 0x01, 0x03,
+                           0x05, 0x00, 0x08, 0, 0, 0x01, 0x9B, 0x00, 0x00, 0x00, 0x00};
+    uint64_t types = 0;
+    CHECK(BitchatProtocol::readRequestSyncTypes(req, sizeof(req), &types));
+    CHECK(types == 0x03u);
+    CHECK(BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_ANNOUNCE));
+    CHECK(BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_MESSAGE));
+    CHECK(!BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_FRAGMENT_NEW));
+}
+
+TEST(bitchat_sync_types_fragments, "UNIT-BITCHAT-012", "The FRAGMENT|FILE_TRANSFER round (2-byte field) excludes messages") {
+    // FRAGMENT | FILE_TRANSFER = bits 5 and 7; GROUP_MESSAGE bit 10 widens it to 2 bytes
+    const uint8_t req[] = {0x04, 0x00, 0x02, 0xA0, 0x04};
+    uint64_t types = 0;
+    CHECK(BitchatProtocol::readRequestSyncTypes(req, sizeof(req), &types));
+    CHECK(types == 0x04A0u);
+    CHECK(!BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_MESSAGE));
+    CHECK(BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_FRAGMENT_NEW));
+    CHECK(BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_FILE_TRANSFER));
+}
+
+TEST(bitchat_sync_types_truncated, "UNIT-BITCHAT-013", "A truncated types TLV is not read") {
+    const uint8_t req[] = {0x04, 0x00, 0x02, 0x03};  // claims 2 bytes, has 1
+    uint64_t types = 0;
+    CHECK(!BitchatProtocol::readRequestSyncTypes(req, sizeof(req), &types));
+}
+
+TEST(bitchat_sync_replay_mark, "UNIT-BITCHAT-014", "A sync replay sets TTL 0 and the RSR flag, outside the signature") {
+    auto wire = golden();  // v1, TTL 7, flags recipient | signature
+    auto before = wire;
+    static BitchatMessage tx;
+    CHECK(BitchatProtocol::parseMessage(before.data(), before.size(), tx));
+    uint8_t pre1[600];
+    size_t pre1Len = BitchatProtocol::signingPreimage(tx, pre1, sizeof(pre1));
+
+    BitchatProtocol::markSyncReplay(wire.data(), wire.size());
+    CHECK(wire[2] == 0);
+    CHECK(wire[11] == (BITCHAT_FLAG_HAS_RECIPIENT | BITCHAT_FLAG_HAS_SIGNATURE | BITCHAT_FLAG_IS_RSR));
+    // Nothing else changes: payload and signature bytes are the originator's
+    CHECK(memcmp(before.data() + 12, wire.data() + 12, wire.size() - 12) == 0);
+    CHECK(memcmp(before.data(), wire.data(), 2) == 0);
+
+    // The replay still parses and validates, and its signing preimage is unchanged
+    static BitchatMessage rx;
+    CHECK(BitchatProtocol::parseMessage(wire.data(), wire.size(), rx));
+    CHECK(BitchatProtocol::validateMessage(rx));
+    uint8_t pre2[600];
+    size_t pre2Len = BitchatProtocol::signingPreimage(rx, pre2, sizeof(pre2));
+    CHECK(pre1Len == pre2Len && memcmp(pre1, pre2, pre1Len) == 0);
+
+    // A buffer shorter than a header is left alone
+    uint8_t shortBuf[4] = {1, 2, 7, 0};
+    BitchatProtocol::markSyncReplay(shortBuf, sizeof(shortBuf));
+    CHECK(shortBuf[2] == 7);
+}

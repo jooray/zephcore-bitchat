@@ -158,6 +158,17 @@ public:
 	/* Find a TLV in an announce payload; returns its value or nullptr */
 	static const uint8_t *findTLV(const uint8_t *payload, size_t len, uint8_t type, uint8_t *outLen);
 
+	/* REQUEST_SYNC TLV 0x04: the packet types one sync round asks for, a little-endian
+	 * bitfield of 1..8 bytes. False when the request has no valid types TLV, which means
+	 * "all types" (apps before 2026-12). */
+	static bool readRequestSyncTypes(const uint8_t *payload, size_t len, uint64_t *outTypes);
+	/* True if the types bitfield covers msgType (the apps' SyncTypeFlags bit table) */
+	static bool syncTypesInclude(uint64_t types, uint8_t msgType);
+	/* Turn cached wire bytes into a REQUEST_SYNC reply in place: TTL 0 and the
+	 * request-sync-response flag, without which iOS drops a packet older than its
+	 * 2-minute live window. Both are outside the signature. */
+	static void markSyncReplay(uint8_t *wire, size_t len);
+
 	/* Inflate [original size (2B BE for v1, 4B BE for v2+)][raw deflate, or zlib] into out.
 	 * Returns the length, -1 on error. */
 	static int inflatePayload(const uint8_t *in, size_t inLen, uint8_t *out, size_t outCap,

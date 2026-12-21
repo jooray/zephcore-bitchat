@@ -297,7 +297,7 @@ TEST(bitchat_bridge_pacing, "UNIT-BITCHAT-BRIDGE-006", "MeshCore to Bitchat is p
     CHECK(g_bridge.getTxQueued() <= (size_t)BITCHAT_TX_QUEUE_SIZE);
 }
 
-TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cached packets with TTL 0, honours the GCS filter and the recipient") {
+TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cached packets with TTL 0 and RSR, honours the GCS filter and the recipient") {
     setup();
     Phone phone;
     auto msg = phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS, "cache me");
@@ -310,7 +310,8 @@ TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cache
     // Android does not re-trigger DirectLinkAnnouncementPolicy -> REQUEST_SYNC ping-pong).
     CHECK(g_link.out.size() == 2u);
     auto expect = msg;
-    expect[2] = 0;
+    expect[2] = 0;                      // TTL 0
+    expect[11] |= BITCHAT_FLAG_IS_RSR;  // iOS accepts older packets only as sync replies
     CHECK(g_link.out[0] == expect);
     CHECK(g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE && g_link.out[1][2] == 0);
     // Build a real Android/iOS RequestSyncPacket TLV (2-byte BE length, P, M, GR bitstream):
@@ -559,4 +560,36 @@ TEST(bitchat_bridge_encrypted_tlv_dropped, "UNIT-BITCHAT-BRIDGE-014", "Encrypted
     write(phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS + 1000, std::string((const char *)tlv.data(), tlv.size())));
     advance(3500);
     CHECK(g_port.sent.empty());
+}
+
+TEST(bitchat_bridge_sync_rounds, "UNIT-BITCHAT-BRIDGE-015", "REQUEST_SYNC rounds (TLV 0x04) replay messages only to a round that asks for them") {
+    setup();
+    Phone phone;
+    auto msg = phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS, "round trip");
+    write(msg);
+    auto types = [](std::initializer_list<uint8_t> bytes) {
+        std::string out;
+        out.push_back((char)0x04);
+        out.push_back((char)0);
+        out.push_back((char)bytes.size());
+        for (uint8_t b : bytes) out.push_back((char)b);
+        return out;
+    };
+    auto expect = msg;
+    expect[2] = 0;
+    expect[11] |= BITCHAT_FLAG_IS_RSR;
+    // FRAGMENT | FILE_TRANSFER round: only our TTL 0 announce
+    g_link.out.clear();
+    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 1000, types({0xA0, 0x04}), false));
+    CHECK(g_link.out.size() == 1u && g_link.out[0][1] == BITCHAT_MSG_ANNOUNCE && g_link.out[0][2] == 0);
+    // ANNOUNCE | MESSAGE round: the cached message, then the announce
+    g_link.out.clear();
+    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 2000, types({0x03}), false));
+    CHECK(g_link.out.size() == 2u && g_link.out[0] == expect && g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE);
+    // A malformed types TLV is treated like an old app's request (all types)
+    g_link.out.clear();
+    std::string bad = types({0x03});
+    bad[2] = 9;
+    write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 3000, bad, false));
+    CHECK(g_link.out.size() == 2u && g_link.out[0] == expect);
 }

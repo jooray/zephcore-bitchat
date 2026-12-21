@@ -656,18 +656,26 @@ void BitchatBridge::handleRequestSync(const BitchatMessage &msg)
 	bool hasFilter = parseGCSFilter(msg.payload, msg.payloadLength, filter);
 	expireHistory(now);
 
-	/* Cached packets go back with TTL 0, as the apps' GossipSyncManager does. The
-	 * link has no per-connection send: every subscriber gets them. Send our own
-	 * ANNOUNCE AFTER the loop (sendAnnounce reuses s_msg, which backs msg/filter)
-	 * at TTL 0 (SYNC_TTL_HOPS) — TTL 7 would re-trigger Android's
+	/* The apps sync in rounds per packet type (TLV 0x04). The history holds only
+	 * public messages, so it is replayed only for a round that asks for them, or
+	 * for a request without the TLV. */
+	uint64_t syncTypes = 0;
+	bool replay = !BitchatProtocol::readRequestSyncTypes(msg.payload, msg.payloadLength, &syncTypes) ||
+		      BitchatProtocol::syncTypesInclude(syncTypes, BITCHAT_MSG_MESSAGE);
+
+	/* Cached packets go back as received, marked as a sync reply (TTL 0 and the
+	 * RSR flag, as the apps' GossipSyncManager does). The link has no
+	 * per-connection send: every subscriber gets them. Send our own ANNOUNCE
+	 * AFTER the loop (sendAnnounce reuses s_msg, which backs msg/filter) at TTL 0
+	 * (SYNC_TTL_HOPS): TTL 7 would re-trigger Android's
 	 * DirectLinkAnnouncementPolicy -> scheduleInitialSyncToPeer() loop. */
-	for (size_t i = 0; i < BITCHAT_HISTORY_SLOTS; i++) {
+	for (size_t i = 0; replay && i < BITCHAT_HISTORY_SLOTS; i++) {
 		CachedPacket &c = _history[i];
 		if (c.len == 0) continue;
 		if (hasFilter && filter.hasSince && c.timestamp < filter.sinceTimestamp) continue;
 		if (hasFilter && filter.mightContain(c.packetId)) continue;
 		memcpy(s_wire, c.wire, c.len);
-		s_wire[2] = 0;
+		BitchatProtocol::markSyncReplay(s_wire, c.len);
 		_link.broadcast(s_wire, c.len);
 	}
 	sendAnnounce(0);
