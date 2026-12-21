@@ -311,7 +311,7 @@ TEST(bitchat_bridge_sync, "UNIT-BITCHAT-BRIDGE-007", "REQUEST_SYNC replays cache
     CHECK(g_link.out.size() == 2u);
     auto expect = msg;
     expect[2] = 0;                      // TTL 0
-    expect[11] |= BITCHAT_FLAG_IS_RSR;  // iOS accepts older packets only as sync replies
+    expect[11] |= 0x10;  // RSR: iOS accepts older packets only as sync replies
     CHECK(g_link.out[0] == expect);
     CHECK(g_link.out[1][1] == BITCHAT_MSG_ANNOUNCE && g_link.out[1][2] == 0);
     // Build a real Android/iOS RequestSyncPacket TLV (2-byte BE length, P, M, GR bitstream):
@@ -577,7 +577,7 @@ TEST(bitchat_bridge_sync_rounds, "UNIT-BITCHAT-BRIDGE-015", "REQUEST_SYNC rounds
     };
     auto expect = msg;
     expect[2] = 0;
-    expect[11] |= BITCHAT_FLAG_IS_RSR;
+    expect[11] |= 0x10;
     // FRAGMENT | FILE_TRANSFER round: only our TTL 0 announce
     g_link.out.clear();
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 1000, types({0xA0, 0x04}), false));

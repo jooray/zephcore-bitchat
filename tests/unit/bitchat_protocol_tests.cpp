@@ -354,6 +354,14 @@ TEST(bitchat_sync_types_fragments, "UNIT-BITCHAT-012", "The FRAGMENT|FILE_TRANSF
     CHECK(BitchatProtocol::syncTypesInclude(types, BITCHAT_MSG_FILE_TRANSFER));
 }
 
+TEST(bitchat_sync_types_bad_length, "UNIT-BITCHAT-015", "A types TLV of 0 or more than 8 bytes is not read (all types)") {
+    const uint8_t empty[] = {0x04, 0x00, 0x00};
+    const uint8_t wide[] = {0x04, 0x00, 0x09, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    uint64_t types = 0;
+    CHECK(!BitchatProtocol::readRequestSyncTypes(empty, sizeof(empty), &types));
+    CHECK(!BitchatProtocol::readRequestSyncTypes(wide, sizeof(wide), &types));
+}
+
 TEST(bitchat_sync_types_truncated, "UNIT-BITCHAT-013", "A truncated types TLV is not read") {
     const uint8_t req[] = {0x04, 0x00, 0x02, 0x03};  // claims 2 bytes, has 1
     uint64_t types = 0;
@@ -370,7 +378,7 @@ TEST(bitchat_sync_replay_mark, "UNIT-BITCHAT-014", "A sync replay sets TTL 0 and
 
     BitchatProtocol::markSyncReplay(wire.data(), wire.size());
     CHECK(wire[2] == 0);
-    CHECK(wire[11] == (BITCHAT_FLAG_HAS_RECIPIENT | BITCHAT_FLAG_HAS_SIGNATURE | BITCHAT_FLAG_IS_RSR));
+    CHECK(wire[11] == 0x13);  // recipient 0x01 | signature 0x02 | request-sync response 0x10
     // Nothing else changes: payload and signature bytes are the originator's
     CHECK(memcmp(before.data() + 12, wire.data() + 12, wire.size() - 12) == 0);
     CHECK(memcmp(before.data(), wire.data(), 2) == 0);
@@ -382,6 +390,11 @@ TEST(bitchat_sync_replay_mark, "UNIT-BITCHAT-014", "A sync replay sets TTL 0 and
     uint8_t pre2[600];
     size_t pre2Len = BitchatProtocol::signingPreimage(rx, pre2, sizeof(pre2));
     CHECK(pre1Len == pre2Len && memcmp(pre1, pre2, pre1Len) == 0);
+
+    // v2 header (4-byte length): the flags byte is still at offset 11
+    std::vector<uint8_t> v2 = hex(std::string("020207") + kTs + "02" + "00000002" + "0102030405060708" + "6869");
+    BitchatProtocol::markSyncReplay(v2.data(), v2.size());
+    CHECK(v2[2] == 0 && v2[11] == 0x12 && v2[12] == 0 && v2[15] == 2);
 
     // A buffer shorter than a header is left alone
     uint8_t shortBuf[4] = {1, 2, 7, 0};
