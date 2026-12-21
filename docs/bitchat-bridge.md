@@ -121,14 +121,21 @@ announce TLVs are unchanged.
 
 ## Memory
 
-Static RAM and flash from the build reports (`west build`), companion role, with `bitchat.conf` (SMP, settings/NVS,
-and WiFi companion disabled to save RAM/flash):
+Static RAM and flash from the release build reports (`west build`, companion role with `bitchat.conf`: SMP,
+settings/NVS and the WiFi companion are left out to save RAM and flash), v0.10 on ZephCore 1.19.1:
 
 | Board | Flash | RAM / DRAM |
 |---|---|---|
-| rak4631 (nRF52840) | 392,616 B (56.4% of 680 KB, −20.7 KB vs BLE companion) | 249,696 B (95.3% of 256 KB) |
-| wio_tracker_l1 (nRF52840, display UI) | 457,336 B (66.1% of 676 KB) | 258,700 B (98.7% of 256 KB, 3.4 KB free) |
-| heltec_wifi_lora32_v3 (ESP32-S3, serial companion) | 585,924 B (7.0% of 8 MB) | DRAM 332,208 B (83.2%, 66.9 KB free) |
+| rak4631 (nRF52840) | 402,992 B (57.9% of 680 KB) | 249,484 B (95.2% of 256 KB) |
+| wio_tracker_l1 (nRF52840, display UI) | 466,140 B (67.3% of 676 KB) | 259,468 B (99.0% of 256 KB, 2.6 KB free) |
+| heltec_wifi_lora32_v3 (ESP32-S3, no PSRAM) | 586,572 B app (14.8% of its slot) | DRAM 315,864 B (83.0%) |
+| heltec_wireless_tracker_v2 (ESP32-S3, no PSRAM, native USB) | 654,252 B app (16.5% of its slot) | DRAM 380,288 B (99.9%, 384 B free) |
+| heltec_wifi_lora32_v4 (ESP32-S3, PSRAM) | 653,676 B app (8.0% of its slot) | DRAM 259,256 B (68.1%) |
+
+Every nRF52840 and nRF54L15 release board is between 94 and 99 % RAM; that is the static budget, sized at link
+time. On ESP32-S3 boards with PSRAM the companion's contact table and offline queue (`CompanionMesh`, ~110 KB)
+live in PSRAM, as in ZephCore's WiFi companion builds; boards without PSRAM keep it in DRAM. The per-board table
+of each release is in its release notes.
 
 On nRF52840 the bridge's own static RAM is about 29 KB: bridge state 10.5 KB (history 2.2 KB, two fragment buffers
 2.3 KB, relay and part queues 2.5 KB, TX queue 1.2 KB, peer and duplicate caches 2 KB), inflater 8.4 KB, shared RX/TX
