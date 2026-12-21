@@ -45,6 +45,7 @@ protected:
 		def("en", _p->gps_enabled);
 		def("int", _p->gps_interval);
 		def("adv_loc", _p->advert_loc_policy);
+		def("ffix", _p->gps_first_fix);
 #ifdef CONFIG_ZEPHCORE_GPS_GUARD
 		def("fence", _p->gps_fence);
 		def("guard", _p->gps_guard);
@@ -73,6 +74,7 @@ protected:
 		def("cad_base", _p->cad_base);
 		def("probe_int", _p->probe_interval);
 		def("busycap", _p->cad_busycap);
+		def("cad_ceil", _p->cad_ceiling);
 		def("xsf", (void *)_p->extra_sf, EXTRA_SF_MAX);
 		def("disp_rot", _p->display_rotate);
 		def("in_rot", _p->input_rotate);
@@ -105,6 +107,7 @@ protected:
 		def("defs_key", (void *)_p->default_scope_key, sizeof(_p->default_scope_key));
 		def("bc_region", _p->bitchat_region, sizeof(_p->bitchat_region));
 		def("pin", _p->ble_pin);
+		def("ble_name", _p->ble_name, sizeof(_p->ble_name));
 		def("buzz_q", _p->buzzer_quiet);
 		def("auto_add", _p->autoadd_config);
 		def("man_add", _p->manual_add_contacts);
@@ -249,6 +252,10 @@ protected:
 		def("backoff", _p->backoff_multiplier);
 		def("disc_ts", _p->discovery_mod_timestamp);
 		def("gps_set", _p->gps_enabled_set);
+		def("twin", _p->twin_guard);
+		def("fwd_filter", _p->fwd_filter);
+		def("rad", _p->rad_on);
+		def("rad_int", _p->rad_duty);
 	}
 
 public:
@@ -270,6 +277,7 @@ protected:
 		def("name", _p->node_name, sizeof(_p->node_name));
 		def("pass", _p->password, sizeof(_p->password));
 		def("guest", _p->guest_password, sizeof(_p->guest_password));
+		def("ro_pass", _p->ro_password, sizeof(_p->ro_password));
 		def("owner", _p->owner_info, sizeof(_p->owner_info));
 		def("adv_int", _p->advert_interval);
 		def("f_adv_int", _p->flood_advert_interval);

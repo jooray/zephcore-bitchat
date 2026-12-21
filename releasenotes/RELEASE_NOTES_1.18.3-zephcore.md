@@ -1,192 +1,163 @@
 # ZephCore 1.18.3-zephcore
 
-A failed-login limit on repeaters and room servers that now really limits, fewer collisions between
-neighbours after a busy channel, and a memory fix in the KISS modem.
+A failed-login limit that really limits, faster and less colliding transmits on a busy channel, repeaters that
+stop re-flooding damaged packets, a fix for nodes
+that fell silent after 25 days, clocks that can be set back when they run fast, and a working charger on the
+LilyGo T-Impulse Plus.
 
 > [!NOTE]
 > A normal upgrade keeps your identity, settings, contacts and phone pairing.
 
+> [!IMPORTANT]
+> Scripts that read `gps` output, or set `backoff.multiplier`, need updating. See [Command changes](#command-changes).
+
 ---
 
-## The failed-login limit now stops password guessing
+## Password guessing is stopped
 
-Repeaters and room servers count wrong passwords: four in three minutes, from anyone. Until now
-that count only chose a log line. The right password was still accepted at any rate, so a
-stranger in radio range could keep guessing as fast as the airtime allowed.
+Repeaters and room servers counted wrong passwords but still accepted the right one at any rate. Now, **after
+four wrong passwords in three minutes, no password is checked** (admin or guest, right or wrong) until the three
+minutes are over. Clients already on the access list still log in, as does the USB console; use either if
+someone in range keeps password logins closed this way.
 
-- **After four wrong passwords in three minutes, no password is checked**, the right one included,
-  until the three minutes are over. This applies to the repeater and the room server, admin and
-  guest passwords alike.
-- **Clients already on the access list keep logging in without a password** during that time, as
-  the app does when you open a repeater you have used before.
-- Anyone in range can now hold password logins closed by sending four wrong ones every three
-  minutes. If that happens, log in from a client that is already on the access list, or over USB.
+Guessing a message's check code is limited the same way, on every node: **after four packets that claim to come
+from one of your contacts or clients but fail their check within five minutes**, packets from contacts or clients
+whose ID starts with the same byte are not read until the five minutes are over.
 
-## Fewer collisions after a busy channel
+## Busy channels: fewer collisions, shorter waits
 
-Before a node transmits it listens, and if it hears the channel in use it waits and tries again.
-Two things made neighbours that waited out the same packet collide with each other afterwards:
+- **Retries spread wider.** A node that finds the channel busy now waits one of 10 short steps (about 12 ms each
+  on default settings) instead of one of three long ones, counted from the end of the packet it heard. Neighbours
+  that waited out the same packet no longer transmit on top of each other.
+- **Repeaters forward sooner.** The random hold of up to 2 s before a forward is replaced by the same short step;
+  repeaters with many neighbours use up to 64 steps. On a busy roof repeater the delay per hop fell from 2.6 to
+  2.1 s with no more collisions.
+- **SX1262 boards check the channel for the right length.** Since 1.16.5 they listened 16 symbols instead of 4
+  before transmitting, which was slow and could miss a packet at SF9 and above.
+- **Adaptive CAD and the noise floor are steadier.** Packets the node hears but cannot decode no longer count as
+  false alarms, and brief false dips no longer pull the noise floor down by 3 dB.
+- **SX126x nodes with `rxduty` on receive and forward more on a busy channel.** A transmit no longer waits for the
+  radio to wake from its listening sleep, which made it start just as the radio began catching the next packet.
+- **A long burst of traffic no longer restarts the radio.** The stuck-radio restart now waits for 10 s without
+  a completed packet.
+- **A packet held back by a busy channel keeps its place in line.** It used to go behind packets queued after it,
+  so the one that had waited longest went out last.
+- **No more endless waits on a busy channel.** A packet that listen-before-talk has held back for 15 s is sent
+  anyway, while the app on the other end still waits for it (`set cad.ceiling`, 5-59 s). A packet the node is
+  receiving at that moment still goes first.
 
-- **The wait only had three possible lengths** (120, 240 or 360 ms), so two waiting nodes picked
-  the same one about a third of the time. Both then listened at the same moment, both heard
-  nothing, and both transmitted together.
-- **A node that was receiving sent the moment that packet ended**, without waiting at all. Every
-  node in range that had something ready did the same.
+New `get lbt.stats` shows how listen-before-talk is doing;
+the `lbt_logging.conf` build option logs every transmit attempt, with how full the send queue is.
 
-Now the wait is picked from ten short steps, each one listen long (about 12 ms on the default
-radio settings), and it is counted from the moment the packet the node was hearing ends, not from
-when it first noticed the channel busy or finished handling that packet. Two waiting neighbours
-pick the same step about once in ten (on a crowded hilltop the node uses more steps, see below); on a busy site, where most gaps between repeated packets
-close within a tenth of a second, a longer spread meant a node rarely got a turn at all. The spread stays the same after a busy
-try, so a node that lost one race is not pushed to the back of the next one. During a burst of repeated packets a node now uses the short gaps between
-them, where it used to sleep through them: on a busy roof repeater the longest wait to transmit
-was over 10 seconds.
+## Repeaters stop re-flooding damaged copies
 
-A repeater no longer pushes its own forward back each time it hears a neighbour repeat the same
-packet. Waiting for each packet to end already makes it give way, and the extra delay made no
-measurable difference on a busy roof repeater over a night of traffic. `get backoff.multiplier`
-and `set backoff.multiplier`, which tuned that delay, are removed. A saved value is ignored.
+LoRa's checksum lets some errors in the last two bytes of a packet through. A repeater cannot tell such a copy is
+damaged, and because its bytes changed it looks like a new packet, so the whole mesh used to flood it again: on a
+busy repeater about one forward in ten was a copy nobody could read. Now **a repeater does not forward a copy that
+is a few bits off a packet it has just forwarded** and has heard at least twice. Every packet is still forwarded
+once. `get twin.guard` shows how many copies were held back; `set twin.guard off` turns it off.
 
-**Repeaters forward sooner.** A repeater used to hold every packet it forwards for a random time
-of up to about 2 seconds before even listening. Most of the time the channel was busy by then
-anyway, so the hold only added delay. Now a forward waits the same short random step as a retry,
-counted from the end of the packet that brought it. On a busy roof repeater this cut the typical
-delay per hop from 2.6 to 2.1 seconds, with no more collisions and no lost packets. The number
-of steps grows with how many neighbours repeat the same packets, from 10 to at most 64, so a
-crowded hilltop spreads its neighbours wider. `get txdelay` now shows that estimate and the
-number of steps.
+## LilyGo T-Impulse Plus
 
-Nothing changes in how a busy channel is treated: a node never transmits over traffic it can hear.
-The radio restart that used to fire after 4 seconds of receiving now waits for 10 seconds with no
-packet completing, so it no longer cuts off receptions in a busy burst; it remains as a safety net
-for a stuck radio.
+The battery now charges on USB without LilyGo's firmware first, the wristband no longer restarts every few
+minutes on USB (which dropped Bluetooth), and the GPS is switched on rather than off.
 
-New: **`get lbt.stats`** shows how often listen-before-talk found the channel clear or busy, how
-often a busy reading was followed by an actual reception, and the longest time the node has been
-held back. `clear stats` resets it. See `docs/CLI_commands.md`.
+## A clock that runs fast can be set back
 
-For digging deeper there is a diagnostic build option, `lbt_logging.conf` (added after
-`packet_logging.conf`): it prints one `LBT ...` line for every transmit attempt, with the outcome,
-the signal strength right after a busy reading, the wait chosen and how long the packet has
-waited since it was queued. On SX126x radios a busy
-line also says whether the receiver had just heard the start of a packet that turned out not to be
-MeshCore's, which helps tell other LoRa traffic on the channel apart from the mesh. Tools that read the packet
-lines, such as mctomqtt, ignore these lines. `ver` shows `+lbtlog` on such a build.
+Node clocks run a little fast: a second or two a day on most boards, and up to about 40 s a day on an ESP32 with
+`powersaving on`. Until now the app and the CLI could only move the clock forward, so a fast node stayed ahead
+and the app kept asking to fix the clock. Now **an earlier time is accepted** from the app's time sync, `time`
+and `clock sync`: the clock runs at 11/12 speed until it matches instead of jumping back, so adverts, logins and
+replay checks keep working on the way. A minute ahead is gone in 12 minutes, an hour in 12 hours. GPS and mesh
+time sync correct a fast clock the same way; before, they set it back in one jump, which made the node's
+adverts and logins look like replays to the nodes that had heard it. A time before the firmware's build date is
+still refused, and `clkreboot` still resets the clock at once. The app may keep showing its clock hint until the
+clock has caught up.
 
-## SX1262 boards listen for the right length before transmitting
+## New role: forwarder (two radios, one node)
 
-Before every transmission a node checks the channel for a few symbols (CAD). On SX1262 boards (RAK4631,
-RAK3401, Heltec, Seeed SX1262 boards and others) the radio was told the wrong length and listened for 16 symbols
-instead of 4 since 1.16.5; LR1110 and LR2021 boards were not affected. The check took about 33 ms instead of 8 at
-SF7/62.5 kHz, the backoff steps were shorter than the check, and at SF9 and above a packet that began during the
-check could be missed. Now it listens 4 symbols. On a busy roof repeater the wait before a forward is about a fifth
-shorter at the same traffic, with no more collisions. After the update the adaptive CAD may sit one step more
-sensitive for a while until it re-settles.
+A board with two LoRa radios can join two MeshCore networks on different radio settings, such as two neighbouring
+countries, replacing a Linux host running meshcore-forwarder with two radio boards. It **forwards, never repeats**:
+a packet heard on one radio may go out on the other, never back on its own. Both sides share the identity, logins,
+regions and neighbour list; each radio has its own settings (`set freq.a`, `set freq.b`, or `freq.peer` over remote
+admin). `fwd` rules choose what crosses by route, type, region, channel and hops; a new forwarder carries nothing
+until you add them. A repeater reflashed as a forwarder keeps its identity, logins and regions. Build with
+`boards/common/forwarder.conf` plus the second radio's conf (RAK4631 + RAK13300:
+`boards/nrf52840/rak4631/rak13300.conf`); not in the release downloads yet. See [FORWARDER.md](../docs/FORWARDER.md).
 
-## Steadier noise floor
+## Fixes
 
-For a few milliseconds after the receiver starts listening, the radio reports no signal at all and then
-climbs to the real level. The node starts listening again many times a minute without the noise-floor
-measurement knowing, so now and then that measurement caught the dip and pulled the noise floor
-down by about 3 dB for a couple of minutes.
+- **A node no longer falls silent after 25 days.** If every transmit had gone out at the first try for 25 days,
+  it stopped transmitting (and later receiving) until a reboot. Quiet repeaters and long-running companions were
+  at risk.
+- **Idle nodes sleep longer**: no more waking every 5 s after a burst of repeated packets.
+- **Duty-cycle budget** refills exactly; it could come back almost empty after days without a transmit.
+- **Only real LoRa bandwidths are accepted** (7.8 to 500 kHz, limited to what the radio supports). A value such
+  as 42 or 100 used to be saved while the radio ran at 125 kHz; a node with such a value starts on defaults.
+- **SF8 / 15.6 kHz** now works between SX1262 or LR2021 boards and the rest of the mesh.
+- **LR2021 boards send the right packet again.** Each time the channel check found the channel busy, the radio
+  kept the unsent packet, and every later transmit sent an older packet instead of the current one, until a
+  restart. A repeater forwarded stale packets and a companion's messages went out late or not at all.
+- **SNR in quarter-dB steps** on SX1262, LR1110 and LR2021 boards (it read up to 0.75 dB low).
+- **LR1110 and LR2021:** never transmit when the channel check fails; receive duty cycle keeps its margin on
+  fast presets.
+- **LR1110 receive duty cycle:** the radio holds its interrupt line low while it sleeps (firmware 0x0306 and
+  later), so a floating line can no longer look like a packet and cut a listen window short.
+- **LR2021 boards with a crystal** (Meshnology W12, Seeed LR2021 EVK) now correct the crystal's warm-up drift
+  while transmitting, which keeps long packets on frequency. Boards with a TCXO are unchanged.
+- **Seeed LR2021 EVK** runs the radio on its DC-DC converter instead of the LDO, as Semtech's reference
+  configuration for the Wio-LR2021 module does.
+- **LR2021 transmit power below 22 dBm follows the setting.** The power table is Semtech's current one: with the
+  old table, `set tx 13` sent about as much as 12, and 14 to 16 dBm all came out alike. The LR2021 radio
+  software and its firmware patch are Semtech's latest (driver v2.1.0, patch 0x16). 22 dBm is unchanged. The
+  2.4 GHz table is Semtech's current one too.
+- **Heltec receive workaround** (`0x08B5`) now survives radio sleep.
+- **Companion:** the app's airtime factor is limited to 0–9, as `set af` is.
+- **Companion:** when a contact you already have a route to keeps answering by flood, the companion sends it
+  the route again, as MeshCore always meant to. The check never fired before, here or in MeshCore.
+- **`tempradio`** takes at most 35000 minutes; longer times never reverted.
+- **Lower power when off or idle:** RAK4631 and RAK3401 1W switch off WisBlock slot power on `poweroff` (about
+  30 mA to 1.3 mA with GPS, as measured by MeshCore); the unused radio on RAK3401 firmware on a RAK4631 core
+  sleeps; e-paper controllers on T-Echo and ThinkNode M1 sleep while the screen is off.
+- **INA219 power monitors** draw about 4 µA between telemetry readings instead of about 0.6 mA: the chip is
+  powered down after each reading (about 6% of a XIAO nRF52840 solar repeater's draw). Thanks to **ha5la**
+  ([@ha5la](https://github.com/ha5la)) for finding, measuring and fixing this.
+- **Room server:** a login no longer lowers a member's or admin's role. A mistyped password on a room with
+  `allow.read.only` on used to turn an admin into a read-only guest; lowering a role is `setperm`'s.
+- **KISS modem:** an `EncryptData` plaintext over 184 bytes is refused instead of overwriting memory.
+- **ESP32-C6 repeaters and room servers keep their USB console after `reboot`.** It stopped answering until the
+  board was unplugged (LilyGo T-Lora C6, XIAO ESP32-C6).
+- **Wi-Fi (observer, MQTT uplink, Wi-Fi companion):** after the access point goes away, the node reconnects on its
+  own with short, then growing pauses, instead of every 5 s.
+- **Observer:** reports its real noise floor and receive airtime to MQTT; it sent 0 for both. It also runs the
+  radio's receiver watchdog and temperature recalibration, as repeaters do.
+- **MQTT status (observer and repeater uplink)** now carries `packets_recv` and `packets_sent`, so CoreScope
+  shows the receive-error rate for ZephCore nodes.
 
-- A reading that would be the first, or that lies 6 dB or more below the current noise floor, is now
-  taken again 10 ms later, and the second reading counts.
-- A reading below what physics allows for the bandwidth is thrown away instead of being counted
-  as the lowest possible value.
-- Right after a restart, the first few readings now count equally, so one bad first reading no
-  longer takes minutes to wash out.
+## New
 
-`get cad.stats` on the USB console shows how often each happened (`c` and `l`).
+- **KISS modem protocol 2:** `GetCapabilities`, `SetRxBoostedGain` and `SetFemState`, as in MeshCore. The AGC
+  interval commands answer `Unsupported`.
+- **SenseCAP Solar:** `set leds.brightness <0-100>` dims the heartbeat LED; new nodes start at 10 %.
+- **GPS anti-spoofing guard** as a build option (`CONFIG_ZEPHCORE_GPS_GUARD`, off in release builds): rejects
+  implausible fixes, fences repeaters to `gps fence` metres of their location, and only lets trusted fixes set the
+  clock. Commands: `gps guard`, `gps fence`, `gps ref`.
 
-## Adaptive CAD no longer mistakes undecodable packets for false alarms
+## Command changes
 
-The node tunes its listen-before-talk sensitivity by testing it in quiet moments: if the test says
-"busy" and no packet follows, it counts a false alarm, and enough false alarms make it less
-sensitive. A packet the node can hear but not decode, too weak, or with a damaged header, also
-counted as a false alarm, which nudged the node toward ignoring real traffic. Now the radio notes
-whether a packet start (preamble) or header showed up after the test; if so it counts as real
-traffic. `get cad.stats` shows these as a new `u` column next to `t`.
+Details in [CLI_commands.md](../docs/CLI_commands.md).
 
-## LilyGo T-Impulse Plus charges its battery
-
-The T-Impulse Plus has a charger chip that starts with charging switched off and has to be set up
-by the firmware. ZephCore never did, so the battery only charged after LilyGo's own firmware had
-run, and stopped again once the battery ran flat. On USB the chip also restarted the whole
-wristband every few minutes, which showed up as dropped Bluetooth connections.
-
-- **The charger is now set up at every start**, the way LilyGo's firmware does it, so the battery
-  charges on USB without flashing anything else first.
-- **The restarts on USB stop.** ZephCore keeps the charger's watchdog switched off.
-- **The GPS works.** ZephCore switched the GPS off when it meant to switch it on, so the
-  wristband never found its GPS and the app showed GPS as not supported.
-
-## Other changes
-
-- **A node no longer falls silent after 25 days.** A node whose transmits had all gone out at the first try for
-  24.9 days stopped transmitting for up to another 24.9 days, and stopped receiving too once its queue had
-  filled. Only a reboot brought it back sooner. Repeaters on a quiet channel and companions that stay on for
-  weeks were the ones at risk.
-- **Idle nodes sleep longer.** Once a node had heard a packet repeated and then fell quiet, it woke every
-  5 seconds for as long as it ran. It now returns to waking only for its regular channel measurement (15 s).
-- **Companion: the app's airtime factor is limited to 0–9**, as `set af` is. A larger value used to apply until
-  the next restart and then become 9 without notice; from 200 up it switched the duty-cycle limit off. The app
-  now gets an error and the setting stays as it was.
-- **Duty-cycle budget refills exactly.** After about five days without a transmit (at 10 %) the budget could
-  come back almost empty and delay the next transmit, and rounding lost up to 5 % of the allowance while a
-  packet was waiting.
-- **`tempradio` takes at most 35000 minutes** (about 24 days). A longer time was accepted but never reverted.
-- **Heltec receive workaround stays enabled.** Boards using the Heltec `0x08B5` workaround now apply it while
-  the radio is awake during configuration and retain it across warm sleep, including the AGC reset path.
-  Previously it was written after receive started and was lost at the radio's first sleep.
-- **KISS modem: the encrypt command no longer overwrites memory.** A host that sent the
-  `EncryptData` command with a plaintext longer than 192 bytes wrote past a buffer in the modem's
-  memory. Plaintexts over 184 bytes, the most a packet can carry, are now refused with
-  `EncryptFailed`. Only the computer on the modem's serial port could send it.
-- **KISS modem: protocol version 2.** A host can now ask which radio controls the modem has
-  (`GetCapabilities`), switch the radio's boosted receive gain (`SetRxBoostedGain`) and, on boards
-  with a switchable LNA in the front end, turn that LNA on or off (`SetFemState`). These follow
-  MeshCore's KISS protocol 2. ZephCore does not take MeshCore's timed AGC reset: the modem keeps
-  resetting a stuck receiver only after a long silence, as every ZephCore role does, so the AGC
-  interval commands answer `Unsupported`. None of these settings is saved across a restart.
-- **SenseCAP Solar: dimmer heartbeat LED.** The white LED's heartbeat blink can now be dimmed with
-  `set leds.brightness <0-100>`, and a newly set-up node starts at 10%, as in MeshCore. A node you
-  already use keeps its current brightness (100%); `set leds.brightness 10` gives the new default.
-- **SX1262 and LR2021 boards at SF8 with 15.6 kHz bandwidth can talk to the rest of the mesh.** On this one
-  setting the two radio types left low-data-rate optimisation off, while LR1110 boards and MeshCore nodes
-  have it on, so packets between them failed. Other settings were not affected.
-- **SX1262 boards report signal-to-noise in quarter-dB steps.** They used to round it down to a whole dB, so
-  SNR values read up to 0.75 dB low. Neighbour lists, statistics and the app now show the finer value.
-- **A bandwidth that is not a LoRa bandwidth is refused.** `set radio`, `tempradio` and the app accepted any
-  number from 7 to 500 kHz. A value such as 42 (for 41.7) or 100 was saved and shown, but the radio ran at
-  125 kHz and the node dropped off the mesh. Now only 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250 and
-  500 kHz are accepted, and only those the board's radio has (LR1110 from 10.4, LR2021 from 31.25 plus 203, 406, 812 and 1000, SX127x from 62.5). A node that
-  has such a value saved starts on the default radio settings after the update.
-- **LR1110 and LR2021 boards: receive duty cycle keeps its safety margin on fast presets.** The sleep time was rounded up
-  to a whole millisecond, which on presets with short symbols used up the margin against missing a packet.
-- **LR1110 and LR2021 boards never transmit when the channel check itself fails.** If the listen-before-talk check did
-  not complete, the node used to transmit anyway. It now restores reception and tries again later.
-- **LR1110 and LR2021 boards report signal-to-noise in quarter-dB steps**, like SX1262 boards.
-- **GPS commands follow MeshCore 1.18's.** `gps` now reads like `> on, waiting, 7 sats 3m ago, periodic (300s)`
-  (`> off, continuous` when off), and replies are `OK` or `Error, ...` as in MeshCore. New: `gps fix` (the last
-  position and its age), `gps once` (one fix now; a GPS that was off goes back off afterwards), `gps period <time>`
-  (MeshCore's name for `set gps duty`; takes `30m`, `48h`, `2d`, and also turns the GPS on) and `gps fix_stats`
-  (how long fixes take). A companion contact you gave remote CLI rights can now run these `gps` commands and
-  `get/set adc.multiplier` over the mesh, as on MeshCore. Scripts that read the old `gps` line (`on, active, fix, 7 sats`)
-  or the lowercase `ok` need updating.
-- **`get advert.loc` / `set advert.loc`.** MeshCore's new name for the location-in-adverts setting
-  (`none`, `share` or `prefs`) works on every node. `gps advert` still works and changes the same setting.
-- **GPS anti-spoofing guard, as a build option.** Builds with `CONFIG_ZEPHCORE_GPS_GUARD` (off in the
-  release builds, as MeshCore's `GPS_GUARD`) check each GPS fix before using it: enough satellites and precision,
-  no jumps faster than 250 km/h, and on repeaters and room servers no further than `gps fence` metres (1000 by
-  default) from the configured location. GPS time sets the clock only from a trusted fix and, once the clock is
-  right, only by small steps; a GPS that keeps disagreeing raises an alert that `gps guard accept` resolves. New
-  commands: `gps guard`, `gps guard on|off|accept`, `gps fence`, `gps ref`.
-- **E-paper boards (T-Echo, ThinkNode M1): the display controller sleeps while the screen is off.** The image
-  stays; the controller wakes on the next screen update. Saves a little standby current, as MeshCore now does.
-- **RAK3401 firmware on a RAK4631 core with a RAK13302: the core's own radio is put to sleep.** It used to idle
-  powered for as long as the board ran.
-- **RAK4631 and RAK3401 1W draw less when switched off.** `poweroff` and the low-battery shutdown left the
-  WisBlock slot power on, so a GPS module, slot sensors and display (and on the RAK3401 1W the amplifier's 5 V
-  supply) kept running while the node was off. They are now switched off too. MeshCore measured a RAK4631 with
-  GPS going from about 30 mA to about 1.3 mA when off.
+| Command | Change |
+|---|---|
+| `gps` | Now as in MeshCore 1.18: `> on, waiting, 7 sats 3m ago, periodic (300s)`; replies `OK` / `Error, ...` |
+| `gps fix`, `gps once`, `gps period <time>`, `gps fix_stats` | New (`gps period` is MeshCore's name for `set gps duty`) |
+| `get/set advert.loc` | New, MeshCore's name for `gps advert` (both work) |
+| `gps firstfix [<time>]` | New: how long the GPS searches after it was off before giving up (default 5 min, `0` = until a fix) |
+| `get/set ble.name` | New on companions: a Bluetooth name of your own instead of `MeshCore-<name>` (after a reboot) |
+| `get lbt.stats` | New; `clear stats` resets it |
+| `get/set cad.ceiling` | New: seconds before a packet held back by a busy channel is sent anyway (5-59, default 15) |
+| `get/set twin.guard` | New on repeaters: damaged copies of a packet already forwarded are not flooded again (default on); `get` shows how many were held back |
+| `get txdelay` | Shows the neighbour estimate and number of steps |
+| `time <epoch>`, `clock sync` | Accept an earlier time and slew the clock back to it (`OK - clock slewing back <n> s`); only a time before the firmware's build day is refused |
+| `get/set backoff.multiplier` | Removed; a saved value is ignored |
+| Remote CLI on a companion | Can run the `gps` commands, `get/set adc.multiplier`, `get/set ble.name` and `get/set buzzer`, as in MeshCore |

@@ -15,3 +15,9 @@ restructure; most describe decisions taken earlier. The system view is in [../DE
 | [0008](0008-storage-and-settings-backend.md) | Storage layout, power-loss writes, BLE bonds in NVS |
 | [0009](0009-wifi-companion-boards.md) | WiFi companion boards and contact counts |
 | [0011](0011-esp32-companion-ble-ota.md) | ESP32 companions update over BLE with MCUmgr (sysbuild builds; `ble_ota: false` opts a board out) |
+| [0013](0013-backward-clock-corrections-slew.md) | A backward clock correction is slewed at 1/12, never stepped; only `clkreboot` steps back |
+| [0014](0014-repeater-twin-guard.md) | A repeater does not re-flood a damaged copy (1-24 bits off) of a flood it forwarded; `twin.guard`, default on |
+| [0015](0015-forwarder-role.md) | Forwarder role: two radios, one node, forward only (never repeat); `prefs_b.json` and `fwd` rules |
+| [0016](0016-sx126x-on-shared-lora-radio.md) | The native radios (SX126x, LR11xx, LR20xx) run on upstream's `lora_radio.c`: generic hooks in patch 0021, ZephCore operations in `lora_radio_zc.c` |
+| [0017](0017-sensor-role.md) | Sensor role: upstream's simple_sensor in upstream shape, an endpoint (never forwards); configurable alerts and series; floods only where upstream does |
+| [0018](0018-dead-pair-filter.md) | Repeaters back off from flood request pairs that never get an answer: one per hour after 8 unanswered over 2 h; `filter`, default on |

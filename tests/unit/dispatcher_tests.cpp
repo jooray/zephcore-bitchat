@@ -222,7 +222,7 @@ TEST(dispatch_lbt_status, "UNIT-DISPATCH-020", "lbt.stats reports streaks, stays
     f.clock.now = 200; f.dispatcher.loop(); f.clock.now = 250;
     char buf[64];
     int n = f.dispatcher.formatLbtStatus(buf, sizeof(buf));
-    CHECK(std::strcmp(buf, "streak:150ms max:150ms ref:2") == 0 && n == int(std::strlen(buf)));
+    CHECK(std::strcmp(buf, "streak:150ms max:150ms ref:2 ceil:0") == 0 && n == int(std::strlen(buf)));
     char tiny[8];
     n = f.dispatcher.formatLbtStatus(tiny, sizeof(tiny));
     CHECK(n == 7 && std::strlen(tiny) == 7);
@@ -328,4 +328,92 @@ TEST(dispatch_budget_long_idle, "UNIT-DISPATCH-025", "Budget refill survives a l
     for (uint32_t t = 100; t <= 200; t += 10) { h.clock.now = t; h.dispatcher.loop(); }
     CHECK(h.radio.attempts == 1 && h.dispatcher.getRemainingTxBudget() == 21);  // 10 + 11 % of 100 ms
     h.clock.now = 1000; h.dispatcher.loop(); h.complete(); CHECK(h.pool.getFreeCount() == 32);
+}
+TEST(dispatch_refusal_order, "UNIT-DISPATCH-026", "Refused or gated packet keeps its place ahead of equal priorities") {
+    const std::vector<std::vector<uint8_t>> order({{9, 0, 0xAA}, {9, 0, 0xBB}});
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f; f.begin();
+        if (gate) f.radio.block_final_gate = true; else f.radio.accept = false;
+        auto a = f.packet(), b = f.packet(); b->payload[0] = 0xBB;
+        f.dispatcher.sendPacket(a, 3); f.dispatcher.sendPacket(b, 3);
+        f.dispatcher.loop();                                           // a picked, refused / gated
+        CHECK(f.radio.attempts == unsigned(1 - gate) && f.pool.getOutboundByIdx(0) == a);
+        f.radio.accept = true; f.radio.block_final_gate = false;
+        f.clock.now = 200; f.dispatcher.loop(); f.complete();
+        f.dispatcher.loop(); f.complete();
+        CHECK(f.radio.sent == order && f.pool.getFreeCount() == 32);
+    }
+}
+TEST(dispatch_lbt_ceiling, "UNIT-DISPATCH-027", "cad.ceiling sends without LBT once the first refusal is that old") {
+    Fixture f; f.begin(); f.radio.accept = false; f.dispatcher.ceiling = 1000;
+    f.dispatcher.sendPacket(f.packet(), 1); f.dispatcher.loop();          // first refusal at 100
+    for (uint32_t t = 200; t <= 1000; t += 100) { f.clock.now = t; f.dispatcher.loop(); }
+    CHECK(f.radio.attempts == 10 && f.radio.no_lbt == 0 && f.radio.sent.empty());
+    f.clock.now = 1100; f.dispatcher.loop();                               // 1000 ms after it
+    CHECK(f.radio.no_lbt == 1 && f.radio.sent.size() == 1);
+    CHECK(f.dispatcher.lbtStats().find("ref:10 ceil:1") != std::string::npos);  // streak not ended
+    f.complete();
+    f.dispatcher.sendPacket(f.packet(), 1);                                // a new packet: own clock
+    f.clock.now = 1200; f.dispatcher.loop(); f.clock.now = 1300; f.dispatcher.loop();
+    CHECK(f.radio.no_lbt == 1 && f.radio.sent.size() == 1);
+    f.radio.accept = true; f.clock.now = 1400; f.dispatcher.loop(); f.complete();
+    CHECK(f.radio.no_lbt == 1 && f.radio.sent.size() == 2 && f.pool.getFreeCount() == 32);
+    CHECK(f.dispatcher.lbtStats().find("ref:0 ceil:1") != std::string::npos);   // a clear send ends it
+
+    Fixture g; g.begin(); g.radio.accept = false;                          // no ceiling: never forced
+    g.dispatcher.sendPacket(g.packet(), 1);
+    for (uint32_t t = 100; t <= 5000; t += 100) { g.clock.now = t; g.dispatcher.loop(); }
+    CHECK(g.radio.no_lbt == 0 && g.radio.sent.empty());
+    g.radio.accept = true; g.clock.now = 5100; g.dispatcher.loop(); g.complete();
+}
+namespace {
+// Hands every retransmit to a peer Dispatcher, as the forwarder role does.
+struct HandoffDispatcher : test_support::Dispatcher {
+    mesh::Dispatcher* peer = nullptr;
+    using test_support::Dispatcher::Dispatcher;
+    void queueRetransmit(mesh::Packet* pkt, uint8_t priority, uint32_t delay_millis) override {
+        static_cast<HandoffDispatcher*>(peer)->acceptHandoff(pkt, priority, delay_millis);
+    }
+    void acceptHandoff(mesh::Packet* pkt, uint8_t priority, uint32_t delay_millis) {
+        mesh::Dispatcher::queueRetransmit(pkt, priority, delay_millis);
+    }
+};
+}
+TEST(dispatch_retransmit_handoff, "UNIT-DISPATCH-028", "A retransmit handed to a peer Dispatcher goes out on the peer radio only") {
+    Clock clock; Radio ra, rb;
+    StaticPoolPacketManager pa, pb;
+    HandoffDispatcher a(ra, clock, pa), b(rb, clock, pb);
+    a.peer = &b; b.peer = &a;
+    { auto p = pa.allocNew(); pa.free(p); }
+    a.begin(); b.begin();
+    a.action = ACTION_RETRANSMIT_DELAYED(1, 30);
+    ra.incoming.push_back({0x09, 0x00, 0xAA});  // flood TXT_MSG, no path
+    a.loop();
+    CHECK(a.received.size() == 1 && pa.getOutboundTotal() == 0 && pb.getOutboundTotal() == 1);
+    CHECK(b.wakes == std::vector<uint32_t>({30}) && a.wakes.empty());
+    clock.now += 30; a.loop(); b.loop();
+    CHECK(ra.attempts == 0 && rb.sent == std::vector<std::vector<uint8_t>>({{0x09, 0x00, 0xAA}}));
+    rb.completion = true; b.loop();
+    CHECK(pa.getFreeCount() == 32);
+}
+namespace {
+struct PeerHoldDispatcher : test_support::Dispatcher {
+    bool peer_receiving = false;
+    using test_support::Dispatcher::Dispatcher;
+    bool holdTxForOtherRadio(uint32_t) override { return peer_receiving; }
+};
+}
+TEST(dispatch_peer_hold, "UNIT-DISPATCH-029", "A hold for another radio defers TX without counting toward RX-stuck recovery") {
+    Clock clock; Radio radio; StaticPoolPacketManager pool;
+    PeerHoldDispatcher d(radio, clock, pool);
+    { auto p = pool.allocNew(); pool.free(p); }
+    d.begin(); d.peer_receiving = true;
+    auto p = d.obtainNewPacket(); p->header = ROUTE_TYPE_FLOOD | (PAYLOAD_TYPE_TXT_MSG << 2); p->payload_len = 1;
+    d.sendPacket(p, 1);
+    for (int i = 0; i < 100; i++) { clock.now += 100; d.loop(); }   // 10 s, past the stuck duration
+    CHECK(radio.attempts == 0 && radio.recoveries == 0);
+    CHECK((d.getErrFlags() & ERR_EVENT_CAD_TIMEOUT) == 0 && pool.getOutboundTotal() == 1);
+    d.peer_receiving = false; clock.now += 100; d.loop();
+    CHECK(radio.attempts == 1);
+    radio.completion = true; d.loop(); CHECK(pool.getFreeCount() == 32);
 }

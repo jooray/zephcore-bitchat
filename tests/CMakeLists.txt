@@ -5,11 +5,18 @@ option(ZEPHCORE_TEST_SANITIZERS "Enable host address/undefined behavior sanitize
 set(PRODUCTION "${CMAKE_CURRENT_LIST_DIR}/../zephcore")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(SX126X_PATCH "${PRODUCTION}/patches/zephyr/0003-lora-sx126x-native.patch")
+set(LORA_RADIO_ZC "${PRODUCTION}/patches/zephyr-new/drivers/lora/native/common/lora_radio_zc.c")
+set(SX126X_ZC "${PRODUCTION}/patches/zephyr-new/drivers/lora/native/sx126x/sx126x_zc.c")
+set(LBM_PATCH "${PRODUCTION}/patches/zephyr/0022-lora-lbm-rx-header-crc.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  "${SX126X_PATCH}" "${CMAKE_CURRENT_LIST_DIR}/support/extract_sx126x_helpers.py")
+  "${SX126X_PATCH}" "${LORA_RADIO_ZC}" "${SX126X_ZC}" "${LBM_PATCH}"
+  "${CMAKE_CURRENT_LIST_DIR}/support/extract_sx126x_helpers.py")
 execute_process(COMMAND "${Python3_EXECUTABLE}"
   "${CMAKE_CURRENT_LIST_DIR}/support/extract_sx126x_helpers.py"
   "${SX126X_PATCH}" "${CMAKE_CURRENT_BINARY_DIR}/sx126x_helpers.inc"
+  "${LORA_RADIO_ZC}" "${CMAKE_CURRENT_BINARY_DIR}/lora_radio_zc.inc"
+  "${SX126X_ZC}" "${CMAKE_CURRENT_BINARY_DIR}/sx126x_zc.inc"
+  "${LBM_PATCH}" "${CMAKE_CURRENT_BINARY_DIR}/lbm_crc.inc"
   COMMAND_ERROR_IS_FATAL ANY)
 add_executable(zephcore_unit
   unit/main.cpp
@@ -17,28 +24,48 @@ add_executable(zephcore_unit
   unit/policy_tests.cpp
   unit/filter_tests.cpp
   ${PRODUCTION}/helpers/FwdFilter.cpp
+  unit/forwarder_rules_tests.cpp
+  ${PRODUCTION}/helpers/ForwarderRules.cpp
+  unit/forwarder_policy_tests.cpp
+  ${PRODUCTION}/helpers/ForwarderPolicy.cpp
+  unit/twin_guard_tests.cpp
+  ${PRODUCTION}/helpers/TwinGuard.cpp
+  support/crc32_ieee.c
   unit/pool_tests.cpp
   unit/contention_tests.cpp
   unit/advert_tests.cpp
   unit/dispatcher_tests.cpp
   unit/identity_tests.cpp
   unit/timesync_tests.cpp
+  unit/clock_slew_tests.cpp
   unit/helper_tests.cpp
   unit/radio_tests.cpp
   unit/sx126x_heltec_tests.cpp
+  unit/sx126x_rx_gate_tests.cpp
+  unit/sx126x_zc_tests.cpp
+  unit/lbm_crc_tests.cpp
   unit/lora_timing_tests.cpp
   unit/prefs_codec_tests.cpp
   unit/prefs_json_tests.cpp
   unit/lpp_tests.cpp
+  unit/time_series_tests.cpp
+  ${PRODUCTION}/helpers/sensors/TimeSeriesData.cpp
+  unit/sensor_rules_tests.cpp
+  ${PRODUCTION}/helpers/sensors/SensorRules.cpp
   unit/telemetry_text_tests.cpp
   unit/gps_cli_text_tests.cpp
   unit/gps_guard_tests.cpp
   unit/kiss_modem_tests.cpp
+  unit/companion_serial_tests.cpp
+  unit/route_hold_tests.cpp
   unit/chat_contacts_tests.cpp
   unit/bitchat_split_tests.cpp
   unit/bitchat_timesync_tests.cpp
   unit/bitchat_protocol_tests.cpp
   unit/bitchat_bridge_tests.cpp
+  unit/client_acl_tests.cpp
+  unit/env_sensor_tests.cpp
+  unit/radiacode_tests.cpp
   support/hash_capture.cpp
   support/identity_utils_boundary.cpp
   support/sha256_reference.cpp
@@ -61,28 +88,62 @@ add_executable(zephcore_unit
   ${PRODUCTION}/helpers/ui/telemetry_text.cpp
   ${PRODUCTION}/helpers/gps_cli_text.cpp
   ${PRODUCTION}/helpers/gps_guard.cpp
+  ${PRODUCTION}/helpers/ClientACL.cpp
+  ${PRODUCTION}/helpers/compat/ZephyrFS.cpp
   ${PRODUCTION}/app/KissModem.cpp
   ${PRODUCTION}/helpers/bitchat/BitchatProtocol.cpp
   ${PRODUCTION}/helpers/bitchat/BitchatBridge.cpp
   ${PRODUCTION}/lib/miniz/miniz_tinfl.c
+  ${PRODUCTION}/adapters/sensors/ZephyrEnvSensors.cpp
+  ${PRODUCTION}/adapters/sensors/radiacode_proto.c
 )
 target_compile_features(zephcore_unit PRIVATE cxx_std_17)
 target_compile_definitions(zephcore_unit PRIVATE CONFIG_ZEPHCORE_PACKET_LOGGING=0
   CONFIG_ZEPHCORE_UI_DESIGN_JOYSTICK=1 CONFIG_ZEPHCORE_UI_DESIGN_BUTTON=0)
+set_source_files_properties(${PRODUCTION}/adapters/sensors/ZephyrEnvSensors.cpp
+  PROPERTIES COMPILE_DEFINITIONS "CONFIG_SENSOR=1;CONFIG_PM_DEVICE=1;CONFIG_ZEPHCORE_SENSORS_LOG_LEVEL=0")
 target_include_directories(zephcore_unit PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}" support unit ${PRODUCTION} ${PRODUCTION}/include ${PRODUCTION}/helpers ${PRODUCTION}/helpers/compat
   ${PRODUCTION}/lib/monocypher ${PRODUCTION}/lib/miniz
   ${PRODUCTION}/adapters/radio
+  ${PRODUCTION}/adapters/sensors
   ${PRODUCTION}/patches/zephyr-new/include ${PRODUCTION}/patches/zephyr-new/drivers/lora/lr11xx)
-if(MSVC)
-  target_compile_options(zephcore_unit PRIVATE /W4)
-else()
-  target_compile_options(zephcore_unit PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-if(ZEPHCORE_TEST_SANITIZERS)
-  if(WIN32 OR MSVC)
-    message(FATAL_ERROR "Use the Linux host target for address/undefined sanitizers")
+function(zephcore_test_options target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
   endif()
-  target_compile_options(zephcore_unit PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
-  target_link_options(zephcore_unit PRIVATE -fsanitize=address,undefined -no-pie)
+  if(ZEPHCORE_TEST_SANITIZERS)
+    if(WIN32 OR MSVC)
+      message(FATAL_ERROR "Use the Linux host target for address/undefined sanitizers")
+    endif()
+    target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(${target} PRIVATE -fsanitize=address,undefined -no-pie)
+  endif()
+endfunction()
+zephcore_test_options(zephcore_unit)
+
+# Storage code on the pinned LittleFS (the west module; CI fetches it at the same revision).
+set(LITTLEFS_DIR "${CMAKE_CURRENT_LIST_DIR}/../modules/fs/littlefs" CACHE PATH "littlefs source")
+if(EXISTS "${LITTLEFS_DIR}/lfs.c")
+  add_executable(zephcore_fs_unit
+    unit/main.cpp
+    unit/fs_chunks_tests.cpp
+    support/lfs/host_fs.cpp
+    ${PRODUCTION}/adapters/datastore/ZephyrFsChunks.c
+    ${PRODUCTION}/adapters/datastore/ZephyrFsUtil.c
+    ${LITTLEFS_DIR}/lfs.c
+    ${LITTLEFS_DIR}/lfs_util.c
+  )
+  target_compile_features(zephcore_fs_unit PRIVATE cxx_std_17)
+  target_compile_definitions(zephcore_fs_unit PRIVATE LFS_NO_DEBUG LFS_NO_WARN LFS_NO_ERROR)
+  target_include_directories(zephcore_fs_unit PRIVATE
+    support/lfs support unit ${PRODUCTION}/adapters/datastore ${LITTLEFS_DIR})
+  zephcore_test_options(zephcore_fs_unit)
+  # Zephyr's littlefs fork uses the Zephyr toolchain's __maybe_unused.
+  set_source_files_properties(${LITTLEFS_DIR}/lfs.c ${LITTLEFS_DIR}/lfs_util.c PROPERTIES
+    COMPILE_OPTIONS "-w" COMPILE_DEFINITIONS "__maybe_unused=__attribute__((unused))")
+else()
+  message(WARNING "littlefs not found at ${LITTLEFS_DIR}: zephcore_fs_unit is not built")
 endif()

@@ -265,6 +265,21 @@ bool CompanionMesh::onContactPathRecv(ContactInfo &from, uint8_t *in_path, uint8
 			return false;  // don't send reciprocal path
 		}
 	}
+	/* A route that delivered stays; the path return's extra is still taken (LLD 06) */
+	if (from.out_path_len != OUT_PATH_UNKNOWN) {
+		uint32_t held = routeFingerprint(from.out_path, from.out_path_len, MAX_PATH_SIZE);
+
+		if (_route_hold.holds(from.id.pub_key, held) &&
+		    routeFingerprint(out_path, out_path_len, MAX_PATH_SIZE) != held) {
+			LOG_DBG("onContactPathRecv: keeping a route that delivered");
+			if (extra_type == PAYLOAD_TYPE_ACK && extra_len >= 4) {
+				processAck(extra);
+			} else if (extra_type == PAYLOAD_TYPE_RESPONSE && extra_len > 0) {
+				onContactResponse(from, extra, extra_len);
+			}
+			return true;
+		}
+	}
 	// let base class handle non-discovery path responses
 	return BaseChatMesh::onContactPathRecv(from, in_path, in_path_len,
 		out_path, out_path_len, extra_type, extra, extra_len);
@@ -274,6 +289,7 @@ void CompanionMesh::loop()
 {
 	BaseChatMesh::loop();
 	drainPendingChannelInfos();
+	countMissedAcks();
 
 	/* Check for pending lazy contact/channel writes */
 	int64_t now = _ms->getMillis();
@@ -633,15 +649,24 @@ bool CompanionMesh::continueContactIteration()
 	}
 }
 
-void CompanionMesh::addPendingAck(uint32_t expected, int contact_idx)
+void CompanionMesh::addPendingAck(uint32_t expected, int contact_idx, const ContactInfo *direct_to,
+				 uint32_t wait_ms)
 {
 	uint32_t now_ms = (uint32_t)_ms->getMillis();
+	AckEntry e = {};
+
+	e.expected_ack = expected;
+	e.contact_idx = contact_idx;
+	e.sent_time = now_ms;
+	e.active = true;
+	if (direct_to != nullptr) {
+		e.direct = true;
+		e.route_fp = routeFingerprint(direct_to->out_path, direct_to->out_path_len, MAX_PATH_SIZE);
+		e.wait_ms = wait_ms;
+	}
 	for (int i = 0; i < ACK_TABLE_SIZE; i++) {
 		if (!_ack_table[i].active) {
-			_ack_table[i].expected_ack = expected;
-			_ack_table[i].contact_idx = contact_idx;
-			_ack_table[i].sent_time = now_ms;
-			_ack_table[i].active = true;
+			_ack_table[i] = e;
 			return;
 		}
 	}
@@ -657,18 +682,15 @@ void CompanionMesh::addPendingAck(uint32_t expected, int contact_idx)
 			idx = i;
 		}
 	}
-	_ack_table[idx].expected_ack = expected;
-	_ack_table[idx].contact_idx = contact_idx;
-	_ack_table[idx].sent_time = now_ms;
-	_ack_table[idx].active = true;
+	_ack_table[idx] = e;
 }
 
-int CompanionMesh::findAndRemoveAck(uint32_t ack, uint32_t *out_sent_time)
+int CompanionMesh::findAndRemoveAck(uint32_t ack, AckEntry *out)
 {
 	for (int i = 0; i < ACK_TABLE_SIZE; i++) {
 		if (_ack_table[i].active && _ack_table[i].expected_ack == ack) {
-			if (out_sent_time) {
-				*out_sent_time = _ack_table[i].sent_time;
+			if (out) {
+				*out = _ack_table[i];
 			}
 			_ack_table[i].active = false;
 			return _ack_table[i].contact_idx;
@@ -677,9 +699,33 @@ int CompanionMesh::findAndRemoveAck(uint32_t ack, uint32_t *out_sent_time)
 	return -1;
 }
 
+/* A direct text whose wait ran out without an ACK counts once against the route
+ * it was sent over (LLD 06). The entry stays: a late ACK is still reported. */
+void CompanionMesh::countMissedAcks()
+{
+	uint32_t now = (uint32_t)_ms->getMillis();
+
+	for (int i = 0; i < ACK_TABLE_SIZE; i++) {
+		AckEntry &e = _ack_table[i];
+		ContactInfo ci;
+
+		if (!e.active || !e.direct || e.missed || (uint32_t)(now - e.sent_time) < e.wait_ms) {
+			continue;
+		}
+		e.missed = true;
+		if (getContactByIdx(e.contact_idx, ci)) {
+			_route_hold.missed(ci.id.pub_key, e.route_fp);
+		}
+	}
+}
+
 /* DataStoreHost interface */
 bool CompanionMesh::onContactLoaded(const ContactInfo &c)
 {
+	/* A save cut by a power loss can store a contact twice (ZephyrFsChunks.h). */
+	if (lookupContactByPubKey(c.id.pub_key, PUB_KEY_SIZE)) {
+		return true;
+	}
 	return addContact(c);
 }
 
@@ -792,15 +838,20 @@ ContactInfo *CompanionMesh::processAck(const uint8_t *data)
 	uint32_t ack_crc;
 	memcpy(&ack_crc, data, 4);
 
-	uint32_t sent_time = 0;
-	int contact_idx = findAndRemoveAck(ack_crc, &sent_time);
+	AckEntry e = {};
+	int contact_idx = findAndRemoveAck(ack_crc, &e);
 	if (contact_idx >= 0) {
 		ContactInfo ci;
 		if (getContactByIdx(contact_idx, ci)) {
 			uint8_t ack_push[8];
 			memcpy(ack_push, data, 4);
 			uint32_t now = (uint32_t)_ms->getMillis();
-			uint32_t trip_time = now - sent_time;
+			uint32_t trip_time = now - e.sent_time;
+			/* A direct text acknowledged over the route still stored: it delivered */
+			if (e.direct &&
+			    routeFingerprint(ci.out_path, ci.out_path_len, MAX_PATH_SIZE) == e.route_fp) {
+				_route_hold.delivered(ci.id.pub_key, e.route_fp, now);
+			}
 			put_le32(&ack_push[4], trip_time);
 			sendPush(PUSH_CODE_SEND_CONFIRMED, ack_push, 8);
 			return lookupContactByPubKey(ci.id.pub_key, PUB_KEY_SIZE);
@@ -813,6 +864,15 @@ ContactInfo *CompanionMesh::processAck(const uint8_t *data)
 		}
 	}
 	return checkConnectionsAck(data);
+}
+
+bool CompanionMesh::isRepeatedText(const ContactInfo &from, uint32_t sender_timestamp)
+{
+	if (!_text_repeats.repeat(from.id.pub_key, sender_timestamp)) {
+		return false;
+	}
+	_route_hold.release(from.id.pub_key);  /* our ACK over that route was lost */
+	return true;
 }
 
 void CompanionMesh::onContactPathUpdated(const ContactInfo &contact)
@@ -1023,7 +1083,8 @@ static bool isUpstreamCompanionCommand(const char *cmd)
 		"reboot", "poweroff", "shutdown", "get name", "get wifi.pwd", "set wifi.clear",
 		"get wifi.ssid", "get wifi.enabled", "get wifi.status", "get wifi.ip",
 		"board", "ver", "get tz.offset", "get adc.multiplier",
-		"gps", "gps fix", "gps period", "gps fix_stats", "gps diag",
+		"get ble.name", "set ble.name", "get buzzer",
+		"gps", "gps fix", "gps period", "gps fix_stats", "gps diag", "gps firstfix",
 		"gps guard", "gps fence", "gps ref",  /* CONFIG_ZEPHCORE_GPS_GUARD */
 	};
 	static const char *const prefix[] = {
@@ -1031,9 +1092,10 @@ static bool isUpstreamCompanionCommand(const char *cmd)
 		"set radio.rxgain ", "get tx ", "set tx ", "set rxdelay ", "set agc.reset.interval ",
 		"set path.hash.mode ", "set multi.acks ", "set txdelay ", "set direct.txdelay ",
 		"set name ", "set pin ", "set wifi.ssid ", "set wifi.pwd ", "set wifi.enabled ",
-		"set tz.offset ", "set adc.multiplier ",
+		"set tz.offset ", "set adc.multiplier ", "set ble.name ",
+		"set buzzer ",
 		/* upstream's CommonGpsPrefs, matched by prefix as there */
-		"gps once", "gps on", "gps off", "gps period ", "gps sync",
+		"gps once", "gps on", "gps off", "gps period ", "gps sync", "gps firstfix ",
 		"gps guard ", "gps fence ",
 	};
 	for (const char *e : exact) {
@@ -1085,9 +1147,10 @@ void CompanionMesh::onSignedMessageRecv(const ContactInfo &contact, mesh::Packet
 #endif
 }
 
+/* The app's wait for the answer to a flood: 24 airtimes of the packet (upstream: 16), LLD 06 section 28. */
 uint32_t CompanionMesh::calcFloodTimeoutMillisFor(uint32_t pkt_airtime_millis) const
 {
-	return 500 + (uint32_t)(16.0f * pkt_airtime_millis);
+	return 500 + (uint32_t)(24.0f * pkt_airtime_millis);
 }
 
 uint32_t CompanionMesh::calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t path_len) const
@@ -2031,7 +2094,9 @@ bool CompanionMesh::handleCmdSendTxtMsg(const uint8_t *data, size_t len)
 							break;
 						}
 					}
-					addPendingAck(expected_ack, idx);
+					addPendingAck(expected_ack, idx,
+						      result == MSG_SEND_SENT_DIRECT ? contact : nullptr,
+						      est_timeout);
 				}
 
 				// Response: RESP_CODE_SENT + is_flood(1) + expected_ack(4) + est_timeout(4)
@@ -2250,8 +2315,9 @@ bool CompanionMesh::handleCmdSetDeviceTime(const uint8_t *data, size_t len)
 
 		uint32_t secs = get_le32(&data[1]);
 		uint32_t curr = getRTCClock()->getCurrentTime();
-		// Arduino: only allow setting time forward (prevents time attacks)
-		if (secs >= curr) {
+		/* Forward steps; backward slews (ADR 0013), but not to before
+		 * the firmware's build day. */
+		if (secs >= curr || secs >= FIRMWARE_BUILD_EPOCH) {
 			getRTCClock()->setCurrentTime(secs);
 			time_sync_report(TIME_SYNC_APP);
 			_timesync.noteManualSync((uint32_t)(k_uptime_get() / 1000));
@@ -2286,6 +2352,7 @@ bool CompanionMesh::handleCmdResetPath(const uint8_t *data, size_t len)
 		ContactInfo *c = lookupContactByPubKey(&data[1], PUB_KEY_SIZE);
 		if (c) {
 			resetPathTo(*c);
+			_route_hold.release(c->id.pub_key);
 			markContactsDirty();
 			writeOKFrame();
 		} else {
@@ -2299,7 +2366,9 @@ bool CompanionMesh::handleCmdResetPath(const uint8_t *data, size_t len)
 
 bool CompanionMesh::handleCmdAddUpdateContact(const uint8_t *data, size_t len)
 {
-	if (len >= 1 + PUB_KEY_SIZE + 1 + 1 + 1 + MAX_PATH_SIZE + 32 + 4) {
+	/* A small-order key (all-zero among them) gives an all-zero ECDH secret. */
+	if (len >= 1 + PUB_KEY_SIZE + 1 + 1 + 1 + MAX_PATH_SIZE + 32 + 4 &&
+	    !mesh::Identity::isSmallOrder(&data[1])) {
 		const uint8_t *pub_key = &data[1];
 		ContactInfo *existing = lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
 
@@ -2800,7 +2869,8 @@ bool CompanionMesh::handleCmdSendLogin(const uint8_t *data, size_t len)
 
 bool CompanionMesh::handleCmdSendAnonReq(const uint8_t *data, size_t len)
 {
-	if (len >= 1 + PUB_KEY_SIZE + 1) {
+	/* Small-order key: all-zero ECDH secret, and an all-zero key would leak an anon slot. */
+	if (len >= 1 + PUB_KEY_SIZE + 1 && !mesh::Identity::isSmallOrder(&data[1])) {
 		ContactInfo *contact = lookupContactByPubKey(&data[1], PUB_KEY_SIZE);
 		if (contact == nullptr) {
 			/* FIRMWARE_VER_CODE 13+: allow requests to a non-contact pubkey by

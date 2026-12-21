@@ -105,6 +105,7 @@ own, so a local build of the same board and role is the same firmware.
 | ESP32 companion | `west flash` (image at 0x0) | Simple boot, no MCUboot ([ADR 0001](adr/0001-esp32-boot-and-flash-layout.md)) |
 | ESP32-S3 companion | esptool on the ROM's USB-Serial-JTAG port | Native USB: esptool auto-reset does not work, enter the bootloader with `start dfu` or a 1200-baud touch ([ADR 0002](adr/0002-esp32s3-native-usb-companion.md)) |
 | ESP32 repeater (S3, C-series) | `west flash` after a `--sysbuild` build | MCUboot image; without `--sysbuild` the board silently stops enumerating USB |
+| ESP32-S31 repeater | `west flash` after a `--sysbuild` build | MCUboot at 0x2000 on this SoC; source-only, repeater only (with Wi-Fi OTA; no companion build yet) |
 | nRF54L | `zephyr.hex` over SWD | Build with `--no-sysbuild`; no USB peripheral, so no UF2 |
 | EFR32MG24 | `west flash --runner pyocd` | Needs the `hal_silabs` blobs |
 | STM32WL | `west flash` over SWD / ST-Link | No BLE or USB device: companion protocol and CLI run on USART1 |
@@ -146,7 +147,7 @@ Set them in a board conf or with `-DCONFIG_...=`. The full list with help texts 
 | `ZEPHCORE_BLE_PASSKEY` | 123456 | BLE pairing PIN |
 | `ZEPHCORE_GPS_POLL_INTERVAL_SEC` | 300 | Companion GPS interval between fixes (10 to 86400); the runtime setting is `set gps duty` |
 | `ZEPHCORE_GPS_FIRST_FIX_TIMEOUT_SEC` | 300 | Window for a fix after a full GPS power-off: boot, `gps on`, and every wake when the GPS interval is above `gps standby` |
-| `ZEPHCORE_REPEATER_GPS_INTERVAL_SEC` | 172800 | Repeater and room server GPS interval (48 h); 0 = always on |
+| `ZEPHCORE_REPEATER_GPS_INTERVAL_SEC` | 172800 | Repeater, room server and sensor GPS interval (48 h); 0 = always on |
 | `ZEPHCORE_PACKET_LOGGING` | n | Upstream-format packet log lines (`packet_logging.conf`) |
 | `ZEPHCORE_LBT_LOGGING` | n | Listen-before-talk diagnostic lines (`lbt_logging.conf`), needs packet logging |
 | `ZEPHCORE_WIFI_OTA` | n | WiFi AP + HTTP firmware update (ESP32 repeaters) |

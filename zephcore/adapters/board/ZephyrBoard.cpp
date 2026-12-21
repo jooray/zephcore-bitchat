@@ -25,12 +25,10 @@
 #define NRF52_GPREGRET 1
 #endif
 
-/* ESP32 boards whose console is the native USB-Serial-JTAG: sys_reboot() does
- * a digital soft reset but does not detach the USB PHY, so the D+ pull-up stays
- * asserted and the host never sees a disconnect.  On macOS the serial port then
- * wedges after a settings reboot (GH #43).  Drop the pad before rebooting so the
- * host gets a clean disconnect/re-enumerate.  Gated to exactly the boards that
- * both exhibit the defect and expose the PHY knob to fix it. */
+/* ESP32 boards whose console is the native USB-Serial-JTAG.  reboot() leaves
+ * the pad alone: a software reset keeps the USB-Serial-JTAG link, as ESP-IDF's
+ * esp_restart() does.  rebootToBootloader() drops it so the host sees the app
+ * leave before the ROM download mode enumerates. */
 #if defined(CONFIG_SOC_FAMILY_ESPRESSIF_ESP32) && \
 	DT_NODE_HAS_COMPAT(DT_CHOSEN(zephyr_console), espressif_esp32_usb_serial)
 #include <hal/usb_serial_jtag_ll.h>
@@ -205,6 +203,35 @@ static int tx_led_init(void)
 	return 0;
 }
 SYS_INIT(tx_led_init, APPLICATION, 90);
+#endif
+
+/* User I/O (zephcore,user-io): one bit per line for getGpio()/setGpio(), the
+ * sensor role's `io`. Outputs start inactive; the written output bits are kept,
+ * inputs are read live. Main thread only. */
+#if DT_HAS_COMPAT_STATUS_OKAY(zephcore_user_io)
+#define USER_IO_NODE DT_COMPAT_GET_ANY_STATUS_OKAY(zephcore_user_io)
+
+struct user_io_line {
+	struct gpio_dt_spec spec;
+	uint8_t bit;
+	bool input;
+};
+
+#define USER_IO_LINE(n) {GPIO_DT_SPEC_GET(n, gpios), DT_PROP(n, bit), DT_PROP(n, input)},
+static const struct user_io_line user_io[] = {DT_FOREACH_CHILD_STATUS_OKAY(USER_IO_NODE, USER_IO_LINE)};
+static uint32_t user_io_out;
+
+static int user_io_init(void)
+{
+	for (const struct user_io_line &l : user_io) {
+		if (!gpio_is_ready_dt(&l.spec) ||
+		    gpio_pin_configure_dt(&l.spec, l.input ? GPIO_INPUT : GPIO_OUTPUT_INACTIVE) != 0) {
+			printk("user-io: bit %u not configured\n", l.bit);
+		}
+	}
+	return 0;
+}
+SYS_INIT(user_io_init, APPLICATION, 90);
 #endif
 
 /* How long one battery reading serves every caller. The voltage moves over
@@ -460,12 +487,6 @@ void ZephyrBoard::reboot()
 	zephcore_usbd_detach();
 	k_msleep(100);  /* Hold SE0 long enough for host disconnect debounce */
 #endif
-#ifdef ESP32_USB_SERIAL_DETACH
-	/* Drop the D+ pull-up so the host sees a clean USB disconnect before the
-	 * soft reset (GH #43 — wedged serial port on macOS). */
-	usb_serial_jtag_ll_phy_enable_pad(false);
-	k_msleep(100);  /* Hold SE0 long enough for host disconnect debounce */
-#endif
 	sys_reboot(SYS_REBOOT_COLD);
 }
 
@@ -500,7 +521,7 @@ void ZephyrBoard::rebootToBootloader()
 	k_msleep(100);
 #endif
 #ifdef ESP32_USB_SERIAL_DETACH
-	/* Clean USB disconnect before the soft reset — same reason as reboot(). */
+	/* Clean USB disconnect before resetting into the ROM. */
 	usb_serial_jtag_ll_phy_enable_pad(false);
 	k_msleep(100);
 #ifdef ESP32_FORCE_DOWNLOAD_BOOT
@@ -638,6 +659,32 @@ bool ZephyrBoard::isExternalPowered()
 	return false;
 #endif
 }
+
+#if DT_HAS_COMPAT_STATUS_OKAY(zephcore_user_io)
+uint32_t ZephyrBoard::getGpio()
+{
+	uint32_t v = user_io_out;
+	for (const struct user_io_line &l : user_io) {
+		if (l.input && gpio_pin_get_dt(&l.spec) > 0) {
+			v |= 1u << l.bit;
+		}
+	}
+	return v;
+}
+
+void ZephyrBoard::setGpio(uint32_t values)
+{
+	for (const struct user_io_line &l : user_io) {
+		if (l.input) {
+			continue;
+		}
+		bool on = (values >> l.bit) & 1u;
+		if (gpio_pin_set_dt(&l.spec, on) == 0) {
+			user_io_out = on ? (user_io_out | (1u << l.bit)) : (user_io_out & ~(1u << l.bit));
+		}
+	}
+}
+#endif
 
 bool ZephyrBoard::hasUsbPowerDetect() const
 {

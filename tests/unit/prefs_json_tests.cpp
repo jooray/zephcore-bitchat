@@ -36,16 +36,30 @@ TEST(pjson_companion_roundtrip, "UNIT-PJSON-001", "Companion prefs survive prefs
     CHECK(q.led_brightness == 42);
     CHECK(q.offgrid_home_freq == 869.618f);
     CHECK(std::strcmp(q.bitchat_region, "eu-central") == 0);
+    CHECK(q.gps_first_fix == 1800);
+    CHECK(std::strcmp(q.ble_name, "My Radio") == 0);
+    CHECK(q.cad_ceiling == 42);
 }
 
 TEST(pjson_server_roundtrip, "UNIT-PJSON-002", "Server prefs survive prefs.json field for field") {
     NodePrefs p = sample();
+    strcpy(p.ro_password, "ropw");
     MemStream s;
     CHECK(serverPrefsToJson(p, s));
+    CHECK(s.data.find("ro_pass:\"ropw\"") != std::string::npos);   // upstream's key
     NodePrefs q = defaults();
     CHECK(serverPrefsFromJson(q, s));
     checkServer(q, p);
+    CHECK(std::strcmp(q.ro_password, "ropw") == 0);
     CHECK(q.led_brightness == 42);
+    CHECK(q.gps_first_fix == 1800);
+    CHECK(q.cad_ceiling == 42);
+    CHECK(q.twin_guard == 0);
+    CHECK(q.fwd_filter == 0);
+    // Out of range in the file: the default, not a boundary.
+    MemStream bad("{zc:{cad_ceil:200}}");
+    NodePrefs r = defaults();
+    CHECK(serverPrefsFromJson(r, bad) && r.cad_ceiling == CAD_CEILING_DEFAULT_S);
 }
 
 TEST(pjson_upstream_file, "UNIT-PJSON-003", "A companion prefs.json as upstream v1.17 writes it loads") {
@@ -64,9 +78,14 @@ TEST(pjson_upstream_file, "UNIT-PJSON-003", "A companion prefs.json as upstream 
     CHECK(q.autoadd_max_hops == 3 && q.buzzer_quiet == 1 && q.tz_offset == 2);
     CHECK(q.default_scope_key[15] == 0x0F);
     CHECK(std::strcmp(q.wifi_ssid, "x") == 0 && std::strcmp(q.wifi_pwd, "y") == 0);
+    // Keys upstream added after v1.17 (gps.ffix, comp.ble_name) keep their defaults when absent.
+    CHECK(q.gps_first_fix == -1 && q.ble_name[0] == 0);
     // No "zc" object: ZephCore's own fields keep their defaults.
     NodePrefs d = defaults();
     CHECK(q.cad_auto == d.cad_auto && q.probe_interval == d.probe_interval && q.wake_on_msg == d.wake_on_msg);
+    CHECK(q.cad_ceiling == 15);
+    CHECK(q.twin_guard == 1);
+    CHECK(q.fwd_filter == 1);
 }
 
 TEST(pjson_parse_errors, "UNIT-PJSON-004", "A broken prefs.json leaves prefs untouched, an empty object changes nothing") {

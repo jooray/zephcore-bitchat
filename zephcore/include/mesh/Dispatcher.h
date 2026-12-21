@@ -47,6 +47,10 @@ public:
   */
   virtual bool startSendRaw(const uint8_t* bytes, int len) = 0;
 
+  // ZEPHCORE: as startSendRaw(), without the driver's LBT CAD (cad.ceiling,
+  // LLD 02 §27). The radio's own receive gates still apply.
+  virtual bool startSendRawNoLbt(const uint8_t* bytes, int len) { return startSendRaw(bytes, len); }
+
   /**
    * \returns true if the previous 'startSendRaw()' completed successfully.
    * ZEPHCORE: one-shot — returns true exactly once per completed transmit and
@@ -169,6 +173,14 @@ public:
   // score-based RX delay. Instead, schedule access:
   virtual uint32_t getOutboundSchedule(int i) const = 0;
   virtual uint8_t peekNextOutboundPriority(uint32_t now) const = 0;
+  // ZEPHCORE: puts back a packet just taken by getNextOutbound() that could not
+  // be sent (LBT refusal, final RX gate), ahead of its equal-priority peers so it
+  // keeps its place in line (LLD 02 §26).
+  virtual void requeueOutbound(Packet* packet, uint8_t priority, uint32_t scheduled_for) {
+    queueOutbound(packet, priority, scheduled_for);
+  }
+  // ZEPHCORE: allocNew() calls that found the pool empty, since boot (LBT lines).
+  virtual uint32_t getAllocFails() const { return 0; }
 };
 
 // ZEPHCORE: event-loop hooks. The mesh thread sleeps in k_event_wait(); these
@@ -188,6 +200,7 @@ typedef uint32_t  DispatcherAction;
 #define ERR_EVENT_FULL              (1 << 0)
 #define ERR_EVENT_CAD_TIMEOUT       (1 << 1)
 #define ERR_EVENT_STARTRX_TIMEOUT   (1 << 2)
+#define ERR_EVENT_DIAG1             (1 << 8)    // role-specific error flag
 
 // ZEPHCORE: radio considered stalled after this long neither receiving nor sending.
 #define RADIO_STALL_THRESHOLD_MS    8000
@@ -219,7 +232,8 @@ class Dispatcher {
   uint32_t lbt_next_warn;
   uint32_t lbt_streak_max;
   uint8_t lbt_refusals;
-  bool tx_hold;               // next_tx_time is a live hold (a stale stamp must not hold)
+  uint32_t lbt_forced;        // sends past the LBT ceiling (get lbt.stats ceil:)
+  bool tx_hold;              // next_tx_time is a live hold (a stale stamp must not hold)
   bool wait_rx_end;           // deferred: retry once a reception ends
   uint32_t rx_end_seq_seen;   // getRxEndSeq() when the deferral began
   int8_t cad_offset_shadow;
@@ -266,6 +280,9 @@ protected:
   // ZEPHCORE: how long "receiving" may defer TX with no reception ending before
   // the radio is judged stuck and recoverRxState() runs.
   virtual uint32_t getRxStuckDuration() const;
+  // ZEPHCORE: `cad.ceiling`: a packet deferred this long since its first LBT
+  // refusal is sent without LBT CAD. 0 = never (no ceiling).
+  virtual uint32_t getLbtCeilingMs() const { return 0; }
   // Adaptive CAD moved the operating detPeak offset; subclasses persist it.
   virtual void onCadOffsetChanged(int8_t offset) { }
   // LBT refusals since the last transmit that got out (saturating); logged as
@@ -276,6 +293,14 @@ protected:
   // RX-busy hold, where nothing has been dequeued yet.
   virtual void logTxAttempt(const Packet* pkt, const char* outcome, uint32_t retry_ms) { }
   void stampQueued(Packet* pkt, uint32_t delay_ms);  // ZEPHCORE: LBT logging
+  // ZEPHCORE: where a received packet goes when onRecvPacket() returns
+  // ACTION_RETRANSMIT*: this Dispatcher's own send queue. The forwarder role
+  // overrides it to hand the packet to the other radio's Dispatcher.
+  virtual void queueRetransmit(Packet* pkt, uint8_t priority, uint32_t delay_millis);
+  // ZEPHCORE: true while another radio on this node is receiving a packet and
+  // this one should not transmit over it (forwarder role); checked before the
+  // own-radio RX gate, so it never counts toward the stuck-radio recovery.
+  virtual bool holdTxForOtherRadio(uint32_t /*now*/) { return false; }
   void notifyTxQueued(uint32_t delay_ms) {
     if (_tx_queued_cb) _tx_queued_cb(delay_ms, _tx_queued_user_data);
   }

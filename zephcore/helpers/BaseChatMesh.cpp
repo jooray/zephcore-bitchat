@@ -31,6 +31,7 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name) {
   uint8_t app_data_len;
   {
     AdvertDataBuilder builder(ADV_TYPE_CHAT, name);
+    ZC_TAG_ADVERT(builder);  // ZEPHCORE: FEAT2 ZephCore tag (CONFIG_ZEPHCORE_ADVERT_TAG)
     app_data_len = builder.encodeTo(app_data);
   }
 
@@ -42,6 +43,7 @@ mesh::Packet* BaseChatMesh::createSelfAdvert(const char* name, double lat, doubl
   uint8_t app_data_len;
   {
     AdvertDataBuilder builder(ADV_TYPE_CHAT, name, lat, lon);
+    ZC_TAG_ADVERT(builder);  // ZEPHCORE: FEAT2 ZephCore tag (CONFIG_ZEPHCORE_ADVERT_TAG)
     app_data_len = builder.encodeTo(app_data);
   }
 
@@ -139,6 +141,11 @@ void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, 
   AdvertDataParser parser(app_data, app_data_len);
   if (!(parser.isValid() && parser.hasName())) {
     MESH_DEBUG_PRINTLN("onAdvertRecv: invalid app_data, or name is missing: len=%d", app_data_len);
+    return;
+  }
+  if (parser.getType() == ADV_TYPE_NONE) {
+    // ADV_TYPE_NONE marks our own temporary (anon request) slots; a contact must never be stored with it
+    MESH_DEBUG_PRINTLN("onAdvertRecv: ignoring advert with type NONE");
     return;
   }
 
@@ -258,6 +265,14 @@ void BaseChatMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender
     // len can be > original length, but 'text' will be padded with zeroes
     data[len] = 0; // need to make a C string again, with null terminator
 
+    // ZEPHCORE: a text is characters, then zero padding (a plain one may carry its
+    // attempt number and padding hint); anything else is dropped. A signed text starts 4 bytes later.
+    size_t text_ofs = (flags == TXT_TYPE_SIGNED_PLAIN) ? 9 : 5;
+    if (len < text_ofs || !StrHelper::isTextThenPadding(&data[text_ofs], len - text_ofs, flags == TXT_TYPE_PLAIN)) {
+      MESH_DEBUG_PRINTLN("onPeerDataRecv: text is not text plus padding");
+      return;
+    }
+
     if (flags == TXT_TYPE_PLAIN) {
       from.lastmod = getRTCClock()->getCurrentTime(); // update last heard time
       onMessageRecv(from, packet, sender_timestamp, (const char *) &data[5]);  // let UI know
@@ -268,12 +283,16 @@ void BaseChatMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender
       // NEW: append (potential) extended attempt byte (to make packethash unique)
       ack_hash[4] = data[5 + text_len + 1];
       getRNG()->random(&ack_hash[5], 1);  // make 6th byte random
+      bool repeated = isRepeatedText(from, sender_timestamp);  // ZEPHCORE
 
       if (packet->isRouteFlood()) {
         // let this sender know path TO here, so they can use sendDirect(), and ALSO encode the ACK
         mesh::Packet* path = createPathReturn(from.id, secret, packet->path, packet->path_len,
                                                 PAYLOAD_TYPE_ACK, (uint8_t *) &ack_hash, 6);
         if (path) sendFloodScoped(from, path, TXT_ACK_DELAY);
+      } else if (repeated) {  // ZEPHCORE: our ACK of the first copy was lost; this one floods (LLD 06)
+        mesh::Packet* ack = createAck(ack_hash, 6);
+        if (ack) sendFloodScoped(from, ack, TXT_ACK_DELAY);
       } else {
         sendAckTo(from, ack_hash, 6);
       }
@@ -318,12 +337,16 @@ void BaseChatMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender
 
       uint32_t ack_hash;    // calc truncated hash of the message timestamp + text + OUR pub_key, to prove to sender that we got it
       mesh::Utils::sha256((uint8_t *) &ack_hash, 4, data, 9 + strlen((char *)&data[9]), self_id.pub_key, PUB_KEY_SIZE);
+      bool repeated = isRepeatedText(from, sender_timestamp);  // ZEPHCORE
 
       if (packet->isRouteFlood()) {
         // let this sender know path TO here, so they can use sendDirect(), and ALSO encode the ACK
         mesh::Packet* path = createPathReturn(from.id, secret, packet->path, packet->path_len,
                                                 PAYLOAD_TYPE_ACK, (uint8_t *) &ack_hash, 4);
         if (path) sendFloodScoped(from, path, TXT_ACK_DELAY);
+      } else if (repeated) {  // ZEPHCORE: as for a plain text
+        mesh::Packet* ack = createAck((uint8_t *) &ack_hash, 4);
+        if (ack) sendFloodScoped(from, ack, TXT_ACK_DELAY);
       } else {
         sendAckTo(from, (uint8_t *) &ack_hash);
       }
@@ -395,12 +418,13 @@ void BaseChatMesh::onAckRecv(mesh::Packet* packet, uint32_t ack_crc) {
   ContactInfo* from;
   if ((from = processAck((uint8_t *)&ack_crc)) != NULL) {
     txt_send_timeout = 0;   // matched one we're waiting for, cancel timeout timer
-    packet->markDoNotRetransmit();   // ACK was for this node, so don't retransmit
 
     if (packet->isRouteFlood() && from->out_path_len != OUT_PATH_UNKNOWN) {
       // we have direct path, but other node is still sending flood, so maybe they didn't receive reciprocal path properly(?)
       handleReturnPathRetry(*from, packet->path, packet->path_len);
     }
+    // NOTE: must come after the isRouteFlood() test, as it overwrites the header
+    packet->markDoNotRetransmit();   // ACK was for this node, so don't retransmit
   }
 }
 

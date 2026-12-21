@@ -43,7 +43,11 @@ bool mesh::Utils::constantTimeEqual(const void*, const void*, size_t) {
 }
 // KissModem's hash and encrypt/decrypt commands (not exercised by its tests;
 // the one-fragment sha256 is hash_capture.cpp's).
+// A test that needs a text's ACK hash computed sets test_sha256_zeros: the hash is then all zeros.
+// A test that needs a real digest sets use_reference_sha256 (sha256_reference.h).
+bool test_sha256_zeros = false;
 void mesh::Utils::sha256(uint8_t *hash, size_t size, const uint8_t *a, int alen, const uint8_t *b, int blen) {
+    if (test_sha256_zeros) { memset(hash, 0, size); return; }
     if (!test_support::use_reference_sha256 || alen < 0 || blen < 0 || size > 32)
         throw std::runtime_error("KISS hash command requires real Utils integration");
     std::vector<uint8_t> joined(a, a + alen);
@@ -55,7 +59,10 @@ void mesh::Utils::sha256(uint8_t *hash, size_t size, const uint8_t *a, int alen,
 int mesh::Utils::encryptThenMAC(const uint8_t*, uint8_t*, const uint8_t*, int) {
     throw std::runtime_error("KISS encrypt command requires real Utils integration");
 }
-int mesh::Utils::MACThenDecrypt(const uint8_t*, uint8_t*, const uint8_t*, int) {
+// A test that needs MAC checks to pass or fail sets this; otherwise reaching one throws.
+int (*test_mac_then_decrypt)(const uint8_t*, uint8_t*, const uint8_t*, int) = nullptr;
+int mesh::Utils::MACThenDecrypt(const uint8_t* secret, uint8_t* dest, const uint8_t* src, int src_len) {
+    if (test_mac_then_decrypt) return test_mac_then_decrypt(secret, dest, src, src_len);
     throw std::runtime_error("KISS decrypt command requires real Utils integration");
 }
 // Pure; copied from src/Utils.cpp for the BaseChatMesh contact tests (Mesh.cpp

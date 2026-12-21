@@ -74,6 +74,7 @@ LoRaRadio::LoRaRadio(const struct device *lora_dev, MainBoard &board)
 	  _last_tx(LAST_NONE), _last_tx_err(0), _last_busy_rssi{},
 	  _last_busy_pre(0xFF), _last_busy_fp_age(UINT32_MAX), _foreign_seen(0),
 	  _config_cached(false),
+	  _lbt_off(false), _lbt_off_in_driver(false),
 	  _has_radio_override(false),
 	  _override_freq(0), _override_bw(0),
 	  _override_sf(0), _override_cr(0),
@@ -223,16 +224,22 @@ void LoRaRadio::txWaitThreadFn(void *p1, void *p2, void *p3)
 	}
 }
 
-/* One radio per build, so one stack. */
-K_THREAD_STACK_DEFINE(lora_tx_wait_stack, TX_WAIT_THREAD_STACK_SIZE);
+/* One stack per radio: lora0, and lora1 on a two-radio node. */
+#define LORA_RADIO_COUNT (1 + DT_HAS_ALIAS(lora1))
+K_THREAD_STACK_ARRAY_DEFINE(lora_tx_wait_stacks, LORA_RADIO_COUNT, TX_WAIT_THREAD_STACK_SIZE);
+static atomic_t lora_tx_wait_next;
 
 void LoRaRadio::startTxThread()
 {
 	if (_tx_thread_running) {
 		return;
 	}
-	k_thread_create(&_tx_wait_thread, lora_tx_wait_stack,
-			K_THREAD_STACK_SIZEOF(lora_tx_wait_stack),
+	/* Started once per radio, so the n-th radio started takes stack n. */
+	atomic_val_t idx = atomic_inc(&lora_tx_wait_next);
+
+	__ASSERT(idx < LORA_RADIO_COUNT, "more LoRaRadios than lora* aliases");
+	k_thread_create(&_tx_wait_thread, lora_tx_wait_stacks[idx],
+			K_THREAD_STACK_SIZEOF(lora_tx_wait_stacks[idx]),
 			txWaitThreadFn, this, NULL, NULL,
 			TX_WAIT_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&_tx_wait_thread, "lora_tx_wait");
@@ -354,8 +361,9 @@ void LoRaRadio::buildModemConfig(struct lora_modem_config &cfg, bool tx)
 	 * Set unconditionally so the value reaches the driver via the
 	 * initial RX lora_config() call and survives configureTx()'s
 	 * direction-only fast path (which skips hwConfigure). RX paths
-	 * never read cad.mode, so this is harmless during receive. */
-	cfg.cad.mode = LORA_CAD_MODE_LBT;
+	 * never read cad.mode, so this is harmless during receive. A
+	 * cad.ceiling transmit asks for none (sendRaw()). */
+	cfg.cad.mode = _lbt_off ? LORA_CAD_MODE_NONE : LORA_CAD_MODE_LBT;
 
 	/* LBT CAD length in symbols (a count; drivers default to 2 when it is
 	 * 0, and the SX126x driver encodes it for the chip). The drivers take
@@ -464,15 +472,33 @@ void LoRaRadio::configure(bool tx)
 
 	const char *who = tx ? "configureTx" : "configureRx";
 
+	/* cad.ceiling: the driver's CAD mode changes, to none for one transmit or
+	 * back to LBT after it. lora_config() wants the chip at rest (SX126x
+	 * refuses it from RX), so walk it through REST as reconfigure() does. */
+	if (cfg.cad.mode != LORA_CAD_MODE_LBT || _lbt_off_in_driver) {
+		hwCancelReceive();
+		atomic_set(&_in_recv_mode, 0);
+		bool ok = hwConfigure(cfg);
+
+		_lbt_off_in_driver = cfg.cad.mode != LORA_CAD_MODE_LBT || !ok;
+		if (ok) {
+			_last_cfg = cfg;
+		}
+		_config_cached = ok;
+		LOG_INF("%s: LBT %s for cad.ceiling%s", who,
+			cfg.cad.mode == LORA_CAD_MODE_LBT ? "restored" : "off",
+			ok ? "" : " (config failed, retried next time)");
+		return;
+	}
+
 	if (_config_cached && configParamsEqual(cfg, _last_cfg)) {
 		LOG_DBG("%s: params unchanged, skipping hwConfigure", who);
 		return;
 	}
 
 	/* Fast path: only the TX/RX direction changed, so skip lora_config(); the
-	 * driver keeps a valid config for each direction. Not for loramac-node,
-	 * whose TX and RX configs are disjoint state. */
-	if (!_ops.loramac_node && _config_cached && onlyDirectionDiffers(cfg, _last_cfg)) {
+	 * driver keeps a valid config for each direction. */
+	if (_config_cached && onlyDirectionDiffers(cfg, _last_cfg)) {
 		LOG_DBG("%s: direction-only change, skip hwConfigure", who);
 		_last_cfg = cfg;
 		return;
@@ -766,6 +792,18 @@ int LoRaRadio::recvRaw(uint8_t *bytes, int sz)
 
 bool LoRaRadio::startSendRaw(const uint8_t *bytes, int len)
 {
+	return sendRaw(bytes, len, true);
+}
+
+/* cad.ceiling (LLD 02 §27): the receive gates below still apply; only the
+ * driver's LBT CAD is skipped. SX127x has no driver LBT. */
+bool LoRaRadio::startSendRawNoLbt(const uint8_t *bytes, int len)
+{
+	return sendRaw(bytes, len, _ops.sx127x);
+}
+
+bool LoRaRadio::sendRaw(const uint8_t *bytes, int len, bool lbt)
+{
 	if (len > (int)sizeof(_tx_buf)) {
 		_last_tx = LAST_TOO_LONG;
 		return false;
@@ -805,8 +843,11 @@ bool LoRaRadio::startSendRaw(const uint8_t *bytes, int len)
 	_last_tx_start_ms = k_uptime_get_32();
 
 	/* LBT: stay in RX (no cancel) so the driver's send_async takes its
-	 * RX->TX entry and restores RX itself on CAD-busy. */
+	 * RX->TX entry and restores RX itself on CAD-busy. Without LBT,
+	 * configure() takes the chip out of RX for the mode change. */
+	_lbt_off = !lbt;
 	configureTx();
+	_lbt_off = false;
 
 	memcpy(_tx_buf, bytes, len);
 	/* Published before the _tx_start_sem handoff below so txWaitBudgetMs()
@@ -874,7 +915,9 @@ bool LoRaRadio::startSendRaw(const uint8_t *bytes, int len)
 
 	/* TX has actually started — now we're no longer in RX. */
 	atomic_set(&_in_recv_mode, 0);
-	_lbt_clear++;
+	if (lbt) {
+		_lbt_clear++;  /* a cad.ceiling send is counted by the Dispatcher */
+	}
 	_last_tx = LAST_CLEAR;
 
 	LOG_DBG("TX started async, len=%d", len);
@@ -948,7 +991,7 @@ uint32_t LoRaRadio::getEstAirtimeFor(int len_bytes)
 	float bw = _has_radio_override ? _override_bw : _prefs->bw;
 	uint8_t cr_val = getActiveCodingRate();
 
-	uint8_t min_sf = _ops.loramac_node ? 6 : 5;
+	uint8_t min_sf = _ops.sx127x ? 6 : 5;
 	if (sf < min_sf) sf = min_sf;
 	if (sf > 12) sf = 12;
 	if (bw < 7.0f) bw = 125.0f;
@@ -962,7 +1005,7 @@ uint32_t LoRaRadio::getEstAirtimeFor(int len_bytes)
 	 * format.  See Semtech's lr11xx_radio_get_lora_time_on_air_numerator.
 	 * Treating SF5 as SF6 charged 397 ms for a 126-byte SF5/BW62.5 CR4/8
 	 * packet whose Semtech airtime is 237 ms (confirmed by TX timing). */
-	float fine_sync = (!_ops.loramac_node && sf <= 6) ? 1.0f : 0.0f;
+	float fine_sync = (!_ops.sx127x && sf <= 6) ? 1.0f : 0.0f;
 	float t_preamble = (preambleLengthForSF(sf) + 4.25f + 2.0f * fine_sync) * t_sym;
 
 	/* LDRO threshold must track the SX126x driver's should_enable_ldro()
@@ -1182,6 +1225,14 @@ bool LoRaRadio::isReceiving()
 		return true;
 	}
 	return isChannelActive();
+}
+
+bool LoRaRadio::isReceivingPacket()
+{
+	if (!atomic_get(&_in_recv_mode) || atomic_get(&_tx_active)) {
+		return false;
+	}
+	return hwIsReceiving();
 }
 
 /* ── Receiver hygiene ─────────────────────────────────────────────────

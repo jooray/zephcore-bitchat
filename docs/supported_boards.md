@@ -51,6 +51,7 @@ xiao_nrf52840
 
 <!-- boards:esp32 -->
 ```
+esp32s31_function_coreboard/esp32s31/hpcore   # source-only, no published firmware
 heltec_wifi_lora32_v3/esp32s3/procpu
 heltec_wifi_lora32_v4/esp32s3/procpu
 heltec_wifi_lora32_v43/esp32s3/procpu
@@ -61,8 +62,8 @@ lilygo_t3s3/esp32s3/procpu
 lilygo_tlora_c6/esp32c6/hpcore
 meshnology_w12/esp32s3/procpu
 station_g2/esp32s3/procpu
-thinknode_m9/esp32s3/procpu                 # source-only, no published firmware
-ttgo_lora32/esp32/procpu                    # source-only, no published firmware
+thinknode_m9/esp32s3/procpu                   # source-only, no published firmware
+ttgo_lora32/esp32/procpu                      # source-only, no published firmware
 ttgo_tbeam/esp32/procpu
 xiao_esp32c3
 xiao_esp32c6/esp32c6/hpcore
@@ -118,7 +119,7 @@ xiao_esp32s3/esp32s3/procpu
 > **Source-only — no published firmware, and not a supported configuration.**
 > It is deliberately absent from `build.sh`, the release workflow and the Mesh
 > America catalog, so no release ever carries a binary for it. It is kept in the
-> tree as the one exercise of the SX127x loramac-node radio path, which is old,
+> tree as the one exercise of the SX127x LoRa Basics Modem radio path, which
 > lacks RX duty cycle and RX gain boost, and gets none of the work the native
 > SX126x/LR11xx/LR20xx drivers do. Build it yourself if you want it; expect to
 > maintain it yourself too.

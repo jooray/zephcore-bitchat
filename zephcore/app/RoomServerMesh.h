@@ -20,6 +20,7 @@
 #include <helpers/RoutingPolicy.h>
 #include <helpers/TransportKeyStore.h>
 #include <helpers/RateLimiter.h>
+#include <helpers/ReplyEchoGuard.h>
 
 // ZEPHCORE: the version is injected by CMakeLists.txt; these fallbacks only
 // apply to builds that bypass it.
@@ -92,6 +93,7 @@ class RoomServerMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool recv_pkt_unscoped_flood;
   TransportKey default_scope;
   RateLimiter login_fail_limiter;  // wrong-password attempts (MeshCore#2556)
+  ReplyEchoGuard _reply_echo;      // our last CLI replies, refused as commands
   uint32_t _replay_floor = 0;      // lowest last_timestamp this boot (begin())
   bool region_load_active;
   unsigned long dirty_contacts_expiry;
@@ -128,6 +130,7 @@ protected:
     // Arduino formula: duty% = 100 / (af + 1). af=0 -> 100%, af=9 -> 10%.
     return zcDutyCyclePercent(_prefs.airtime_factor);
   }
+  uint32_t getLbtCeilingMs() const override { return (uint32_t)_prefs.cad_ceiling * 1000U; }  // ZEPHCORE
 
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
   void logRx(mesh::Packet* pkt, int len, float score) override;

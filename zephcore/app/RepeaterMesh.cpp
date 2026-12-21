@@ -15,6 +15,7 @@
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/lora.h>
+#include <zephyr/fs/fs.h>
 #include <zephyr/logging/log.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -160,7 +161,18 @@ void RepeaterMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, fl
   neighbour->advert_timestamp = timestamp;
   neighbour->heard_timestamp = getRTCClock()->getCurrentTime();
   neighbour->snr = (int8_t)(snr * 4);
+  neighbour->side = _side;  // ZEPHCORE
 #endif
+}
+
+// ZEPHCORE: ours. A repeater has one side, so this never changes anything there.
+void RepeaterMesh::noteClientSide(ClientInfo* client) {
+  int idx = (int)(client - acl.getClientByIdx(0));
+  if (idx < 0 || idx >= MAX_CLIENTS) return;
+  if (_shared.client_side[idx] != _side) {
+    _shared.client_side[idx] = _side;
+    client->out_path_len = OUT_PATH_UNKNOWN;
+  }
 }
 
 // ZEPHCORE: ours. Login bookkeeping differs (see body).
@@ -187,10 +199,12 @@ uint8_t RepeaterMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t
     uint8_t received[sizeof(_prefs.password)] = {0};
     uint8_t admin_pw[sizeof(_prefs.password)] = {0};
     uint8_t guest_pw[sizeof(_prefs.guest_password)] = {0};
+    uint8_t ro_pw[sizeof(_prefs.ro_password)] = {0};
     size_t r_len = strnlen((const char *)data, sizeof(received) - 1);
     memcpy(received, data, r_len);
     memcpy(admin_pw, _prefs.password, strnlen(_prefs.password, sizeof(admin_pw) - 1));
     memcpy(guest_pw, _prefs.guest_password, strnlen(_prefs.guest_password, sizeof(guest_pw) - 1));
+    memcpy(ro_pw, _prefs.ro_password, strnlen(_prefs.ro_password, sizeof(ro_pw) - 1));
 
     bool admin_match = mesh::Utils::constantTimeEqual(received,
                   admin_pw,
@@ -198,6 +212,9 @@ uint8_t RepeaterMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t
     bool guest_match = mesh::Utils::constantTimeEqual(received,
                   guest_pw,
                   sizeof(received));
+    /* An empty read-only password disables read-only logins. */
+    bool ro_match = mesh::Utils::constantTimeEqual(received, ro_pw, sizeof(received)) &&
+                    _prefs.ro_password[0] != 0;
 
     /* An empty stored admin password matches nothing: an empty login is a guest
      * login, and admin is then reached only through the ACL. */
@@ -209,6 +226,8 @@ uint8_t RepeaterMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t
 
     if (admin_match) {
       perms = PERM_ACL_ADMIN;
+    } else if (ro_match) {
+      perms = PERM_ACL_READ_ONLY;
     } else if (guest_match) {
       perms = PERM_ACL_GUEST;
     } else {
@@ -223,7 +242,9 @@ uint8_t RepeaterMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t
       return 0;
     }
 
-    client = acl.putClient(sender, 0);
+    bool shared_pw = perms != PERM_ACL_ADMIN;
+    client = acl.putClient(sender, 0, shared_pw);
+    if (client == NULL) return 0;  // table full of admins (or of saved entries, for a shared password)
     if (client->last_timestamp < _replay_floor) client->last_timestamp = _replay_floor;  // a new entry too
     if (sender_timestamp <= client->last_timestamp) {
       LOG_WRN("Possible login replay attack!");
@@ -238,16 +259,15 @@ uint8_t RepeaterMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t
     bool secret_changed = memcmp(client->shared_secret, secret, PUB_KEY_SIZE) != 0;
 
     client->last_timestamp = sender_timestamp;
+    client->last_req_timestamp = sender_timestamp;  // a login clears a forged request mark
     client->last_activity = getRTCClock()->getCurrentTime();
-    /* Role assignment only ever escalates. putClient() hands back the
-     * existing entry for a known pubkey, so writing the role bits
-     * unconditionally lets a later guest login on a key that already holds
-     * admin silently strip those rights — the operator is then locked out
-     * of their own repeater with no way back in over the air. Revoking
-     * admin is a deliberate act and belongs to the CLI. */
-    if (!client->isAdmin()) {
-      client->permissions &= ~0x03;
+    /* A guest or read-only (shared) password never changes a saved entry:
+     * an admin or a `setperm` role keeps its rights, and only the CLI revokes
+     * them. The admin password sets admin. */
+    if (!shared_pw || client->permissions == 0 || client->shared_login) {
+      client->permissions &= ~PERM_ACL_ROLE_MASK;
       client->permissions |= perms;
+      client->shared_login = shared_pw;
     }
     memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
 
@@ -262,8 +282,19 @@ uint8_t RepeaterMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t
         dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
       }
     }
+  } else if (sender_timestamp > client->last_timestamp) {
+    // ZEPHCORE: a fresh re-login of a known client (blank password) clears a forged
+    // request mark. It proves no password, so it never moves last_timestamp: the
+    // mark of CLI and login (LLD 07 section 28).
+    client->last_req_timestamp = sender_timestamp;
+  } else {
+    // ZEPHCORE: a blank re-login at or below the mark is a replay: no reply, so no
+    // path return echoing its outer path.
+    LOG_WRN("Possible login replay attack!");
+    return 0;
   }
 
+  noteClientSide(client);  // ZEPHCORE
   if (is_flood) {
     client->out_path_len = OUT_PATH_UNKNOWN;
   }
@@ -595,36 +626,194 @@ bool RepeaterMesh::allowPacketForward(const mesh::Packet *packet) {
       return false;
     }
   }
-  // ZEPHCORE: the list rules again (for a copy the receive hook let through as
-  // ours), then the request limit, once per distinct packet.
-  if (packet->isRouteFlood()
-      && (_filter.matches(packet) || _filter.overLimit(packet, (uint32_t)_ms->getMillis()))) {
-    return false;
+  // ZEPHCORE: the twin guard, the role's own rules, then the dead-pair filter,
+  // once per distinct packet. A packet refused here leaves no record.
+  uint32_t now = (uint32_t)_ms->getMillis();
+  if (packet->isRouteFlood() && _prefs.twin_guard) {
+    int bits = _shared.twins.twinBits(packet, now);
+    if (bits > 0) {
+      _shared.twins_refused++;
+      packet_log_twin(packet, bits);
+      return false;
+    }
+  }
+  if (!roleAllowsForward(packet)) return false;
+  if (packet->isRouteFlood()) {
+    bool refused = _filter.onRequest(packet, filterNow(), _prefs.fwd_filter, self_id.pub_key[0]);
+    packetLogRequest(packet, refused);
+    if (refused) return false;
+  }
+  if (packet->isRouteFlood() && _prefs.twin_guard) {
+    _shared.twins.noteForward(packet, pathHasSelf(packet), now);
   }
   return true;
 }
 
-// ZEPHCORE: ours. Drops a blacklisted flood copy before it is marked seen, so
-// a later clean copy is still handled; a packet for this node is kept.
-bool RepeaterMesh::filterRecvFloodPacket(mesh::Packet* packet) {
-  if (FwdFilter::isAddressedTo(packet, self_id.pub_key[0])) return false;
-  return _filter.matches(packet);
+// ZEPHCORE: ours. True if this node's hash is anywhere in the packet's path.
+bool RepeaterMesh::pathHasSelf(const mesh::Packet* packet) {
+  uint8_t hash_size = packet->getPathHashSize();
+  const uint8_t* path = packet->path;
+  for (uint8_t n = packet->getPathHashCount(); n > 0; n--, path += hash_size) {
+    if (self_id.isHashMatch(path, hash_size)) return true;
+  }
+  return false;
 }
 
-// ZEPHCORE: ours. The filter state as one small file, replaced atomically.
+// ZEPHCORE: ours. Counts every flood copy for the twin guard, before the seen
+// table; refuses nothing.
+bool RepeaterMesh::filterRecvFloodPacket(mesh::Packet* packet) {
+  if (_prefs.twin_guard) {
+    _shared.twins.noteReception(packet, pathHasSelf(packet), (uint32_t)_ms->getMillis());
+  }
+  return false;
+}
+
+// ZEPHCORE: ours. The dead-pair table in /lfs/repeater/filter, streamed record
+// by record. A file that is not a valid table is rewritten empty, once.
+static bool filter_get(uint8_t* buf, size_t len, void* ctx) {
+  ssize_t n = fs_read((struct fs_file_t*)ctx, buf, len);
+  return n == (ssize_t)len;
+}
+static bool filter_put(const uint8_t* buf, size_t len, void* ctx) {
+  ssize_t n = fs_write((struct fs_file_t*)ctx, buf, len);
+  return n == (ssize_t)len;
+}
+struct FilterSaveCtx {
+  const FwdFilter* filter;
+  uint16_t now;
+};
+static bool filter_writer(struct fs_file_t* file, void* ctx) {
+  const FilterSaveCtx* c = (const FilterSaveCtx*)ctx;
+  return c->filter->save(filter_put, file, c->now);
+}
+
+uint16_t RepeaterMesh::filterNow() {
+  return (uint16_t)(k_uptime_get() / 60000);
+}
+
 void RepeaterMesh::loadFilter() {
   char path[48];
-  uint8_t buf[FwdFilter::BLOB_MAX];
-  size_t len = 0;
   snprintf(path, sizeof(path), "%s/filter", _store->getBasePath());
-  if (zephcore_fs_read_file(path, buf, sizeof(buf), &len)) _filter.load(buf, len);
+  struct fs_dirent entry;
+  if (fs_stat(path, &entry) < 0) return;  // no file: written at the first save
+
+  struct fs_file_t file;
+  fs_file_t_init(&file);
+  bool ok = false;
+  if (fs_open(&file, path, FS_O_READ) == 0) {
+    ok = _filter.load(filter_get, &file, entry.size, filterNow());
+    fs_close(&file);
+  }
+  if (!ok) {
+    LOG_INF("filter: stored table not usable, cleared");
+    _filter.clear();
+    saveFilter();
+  }
 }
+
 void RepeaterMesh::saveFilter() {
   char path[48];
-  uint8_t buf[FwdFilter::BLOB_MAX];
-  size_t len = _filter.save(buf, sizeof(buf));
   snprintf(path, sizeof(path), "%s/filter", _store->getBasePath());
-  if (len > 0) zephcore_fs_atomic_replace(path, buf, len, "filter");
+  FilterSaveCtx ctx = {&_filter, filterNow()};
+  if (zephcore_fs_atomic_write(path, filter_writer, &ctx, "filter")) {
+    _filter.markSaved();
+  }
+  _filter_save_at = 0;
+  _filter_routine_at = futureMillis(FILTER_SAVE_MS);
+}
+
+// ZEPHCORE: ours. Hourly timeout and rate decay; a pair that died or revived
+// is saved within FILTER_SAVE_SOON_MS, other changes at the first hourly tick
+// FILTER_SAVE_MS after the last save.
+void RepeaterMesh::filterTick() {
+  if (millisHasNowPassed(_filter_tick_at)) {
+    _filter.hourly(filterNow());
+    _filter_tick_at = futureMillis(FILTER_TICK_MS);
+    if (_filter.dirty() && millisHasNowPassed(_filter_routine_at)) saveFilter();
+    filterLogTable();
+  }
+  if (_filter.urgent() && !_filter_save_at) {
+    _filter_save_at = futureMillis(FILTER_SAVE_SOON_MS);
+  }
+  if (_filter_save_at && millisHasNowPassed(_filter_save_at)) {
+    saveFilter();
+  }
+  filterLogTableStep();
+}
+
+#if IS_ENABLED(CONFIG_ZEPHCORE_PACKET_LOGGING)
+/* `FLT` console lines for diagnostics (diagpush): one per filter event, and after
+ * each hourly tick a summary line, then the whole table FILTER_DUMP_LINES lines per
+ * FILTER_DUMP_GAP_MS so the console's TX buffer never overflows. Ages are minutes. */
+static void filter_log_slot(const char* ev, const FwdFilter::Slot& s, uint16_t now) {
+  char pair[16];
+  FwdFilter::formatPair(pair, sizeof(pair), s);
+  zc_console_line_start();
+  printk("FLT t=%u ev=%s pair=%s dead=%d streak=%u rate=%u refused=%u heard=%u fwd=%u\n", k_uptime_get_32(), ev,
+         pair, (s.flags & FwdFilter::F_DEAD) ? 1 : 0, (unsigned)s.streak, (unsigned)s.rate, (unsigned)s.refused,
+         (unsigned)(uint16_t)(now - s.t_use), (unsigned)(uint16_t)(now - s.t_fwd));
+}
+static void filter_log_event(FwdFilter::Event ev, const FwdFilter::Slot& s, uint16_t now, void*) {
+  filter_log_slot(FwdFilter::eventName(ev), s, now);
+}
+#endif
+
+void RepeaterMesh::filterLogTable() {
+#if IS_ENABLED(CONFIG_ZEPHCORE_PACKET_LOGGING)
+  zc_console_line_start();
+  printk("FLT t=%u ev=sum on=%u pairs=%d dead=%d refused_req=%u refused_anon=%u probes=%u timed_out=%u\n",
+         k_uptime_get_32(), (unsigned)_prefs.fwd_filter, _filter.numUsed(), _filter.numDead(),
+         (unsigned)_filter.refusedReq(), (unsigned)_filter.refusedAnon(), (unsigned)_filter.probes(),
+         (unsigned)_filter.timedOut());
+  _filter_dump_slot = 0;
+  _filter_dump_at = futureMillis(0);
+#endif
+}
+
+// ZEPHCORE: the next lines of a table dump started by filterLogTable(), when due.
+void RepeaterMesh::filterLogTableStep() {
+#if IS_ENABLED(CONFIG_ZEPHCORE_PACKET_LOGGING)
+  if (_filter_dump_slot < 0 || !millisHasNowPassed(_filter_dump_at)) return;
+  uint16_t now = filterNow();
+  int lines = 0;
+  while (_filter_dump_slot < FwdFilter::SLOTS && lines < FILTER_DUMP_LINES) {
+    const FwdFilter::Slot& s = _filter.slot(_filter_dump_slot++);
+    if (s.flags & FwdFilter::F_USED) {
+      filter_log_slot("tab", s, now);
+      lines++;
+    }
+  }
+  if (_filter_dump_slot >= FwdFilter::SLOTS) {
+    _filter_dump_slot = -1;
+  } else {
+    _filter_dump_at = futureMillis(FILTER_DUMP_GAP_MS);
+  }
+#endif
+}
+
+// ZEPHCORE: packet-logging builds: a `DEAD` line per refusal and an `FLT ev=req`
+// line per tracked request, with the packet hash and the verdict.
+void RepeaterMesh::packetLogRequest(const mesh::Packet* packet, bool refused) {
+#if IS_ENABLED(CONFIG_ZEPHCORE_PACKET_LOGGING)
+  const FwdFilter::Slot* s = _filter.lastSlot();
+  if (!s) return;
+  char pair[16];
+  FwdFilter::formatPair(pair, sizeof(pair), *s);
+  if (refused) packet_log_dead(packet, pair);
+  uint8_t hash[MAX_HASH_SIZE];
+  char hex[MAX_HASH_SIZE * 2 + 1];
+  packet->calculatePacketHash(hash);
+  mesh::Utils::toHex(hex, hash, MAX_HASH_SIZE);
+  const char* verdict = refused ? "refuse" : ((s->flags & FwdFilter::F_DEAD) && _prefs.fwd_filter) ? "probe" : "fwd";
+  zc_console_line_start();
+  printk("FLT t=%u ev=req hash=%s pair=%s type=%d hops=%u verdict=%s on=%u dead=%d streak=%u rate=%u\n",
+         k_uptime_get_32(), hex, pair, packet->getPayloadType(), (unsigned)packet->getPathHashCount(), verdict,
+         (unsigned)_prefs.fwd_filter, (s->flags & FwdFilter::F_DEAD) ? 1 : 0, (unsigned)s->streak,
+         (unsigned)s->rate);
+#else
+  (void)packet;
+  (void)refused;
+#endif
 }
 
 // ZEPHCORE: ours. Zephyr clock formatting.
@@ -699,7 +888,7 @@ void RepeaterMesh::logTxFail(mesh::Packet* pkt, int len) {
 
 // ZEPHCORE: ours. LBT diagnostic lines (CONFIG_ZEPHCORE_LBT_LOGGING), helpers/PacketLog.h.
 void RepeaterMesh::logTxAttempt(const mesh::Packet* pkt, const char* outcome, uint32_t retry_ms) {
-  packet_log_lbt(outcome, pkt, getLbtRefusals(), retry_ms, _radio->getNoiseFloor());
+  packet_log_lbt(outcome, pkt, getLbtRefusals(), retry_ms, _radio->getNoiseFloor(), _mgr);
 }
 
 // ZEPHCORE: no calcRxDelay() here: rx delay is replaced by the adaptive contention window
@@ -732,6 +921,7 @@ mesh::DispatcherAction RepeaterMesh::onRecvPacket(mesh::Packet* pkt) {
   } else {
     recv_pkt_region = nullptr;
   }
+  _filter.noteReply(pkt, filterNow());  // ZEPHCORE: before dedup, flood or direct
   return Mesh::onRecvPacket(pkt);
 }
 
@@ -746,6 +936,12 @@ void RepeaterMesh::onAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, c
 
     reply_path_len = OUT_PATH_UNKNOWN;
     if (data[4] == 0 || data[4] >= ' ') {
+      // A password is text, then zero padding; anything else is dropped before it
+      // can move the client's timestamp (LLD 07 section 28).
+      if (!StrHelper::isTextThenPadding(&data[4], len - 4)) {
+        MESH_DEBUG_PRINTLN("onAnonDataRecv: password is not text plus padding");
+        return;
+      }
       reply_len = handleLoginReq(sender, secret, timestamp, &data[4], packet->isRouteFlood());
     } else if (data[4] == ANON_REQ_TYPE_REGIONS && packet->isRouteDirect()) {
       reply_len = handleAnonRegionsReq(sender, timestamp, &data[5], (len > 5) ? (len - 5) : 0);
@@ -764,7 +960,8 @@ void RepeaterMesh::onAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, c
      * onPeerDataRecv() does for REQ. Flooding it instead is both wasteful
      * and — under flood.max.unscoped=0 — silently undeliverable. */
     ClientInfo* client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
-    bool have_out_path = client != nullptr && client->out_path_len != OUT_PATH_UNKNOWN;
+    bool have_out_path = client != nullptr && client->out_path_len != OUT_PATH_UNKNOWN
+        && _shared.client_side[client - acl.getClientByIdx(0)] == _side;  // ZEPHCORE: learned on this side
 
     switch (mesh::chooseReplyRoute(packet->isRouteFlood(),
                  reply_path_len != OUT_PATH_UNKNOWN, have_out_path)) {
@@ -855,11 +1052,14 @@ void RepeaterMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender
     uint32_t timestamp;
     memcpy(&timestamp, data, 4);
 
-    if (timestamp > client->last_timestamp) { // prevent replay attacks
+    // ZEPHCORE: requests keep their own mark, so a request cannot lock out login
+    // or CLI (LLD 07 section 28).
+    if (timestamp > client->last_req_timestamp) { // prevent replay attacks
+      noteClientSide(client);  // ZEPHCORE
       int reply_len = handleRequest(client, timestamp, &data[4], len - 4);
       if (reply_len == 0) return; // invalid command
 
-      client->last_timestamp = timestamp;
+      client->last_req_timestamp = timestamp;
       client->last_activity = getRTCClock()->getCurrentTime();
 
       if (packet->isRouteFlood()) {
@@ -888,8 +1088,18 @@ void RepeaterMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender
 
     if (!(flags == TXT_TYPE_PLAIN || flags == TXT_TYPE_CLI_DATA || flags == TXT_TYPE_CLI_COMMAND)) {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: unsupported text type received: flags=%02x", (uint32_t)flags);
+    } else if (!StrHelper::isTextThenPadding(&data[5], len - 5, flags == TXT_TYPE_PLAIN)) {
+      // ZEPHCORE: a command is text, then zero padding (a plain text may carry its
+      // attempt number and padding hint); anything else is dropped before it can move the client's
+      // timestamp (LLD 07 section 28).
+      MESH_DEBUG_PRINTLN("onPeerDataRecv: text is not text plus padding");
+      _err_flags |= ERR_EVENT_DIAG1;   // report in next Get Stats
+    } else if (_reply_echo.matches(data, 5 + strnlen((const char *)&data[5], len - 5))) {
+      // ZEPHCORE: one of our own CLI replies coming back with the hash bytes swapped.
+      MESH_DEBUG_PRINTLN("onPeerDataRecv: text is our own reply");
     } else if (sender_timestamp >= client->last_timestamp) { // prevent replay attacks
       bool is_retry = (sender_timestamp == client->last_timestamp);
+      noteClientSide(client);  // ZEPHCORE
       client->last_timestamp = sender_timestamp;
       client->last_activity = getRTCClock()->getCurrentTime();
 
@@ -929,6 +1139,7 @@ void RepeaterMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender
         }
         memcpy(temp, &timestamp, 4);        // mostly an extra blob to help make packet_hash unique
         temp[4] = (TXT_TYPE_CLI_DATA << 2); // NOTE: legacy was: TXT_TYPE_PLAIN
+        _reply_echo.note(temp, 5 + text_len);
 
         auto reply = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, secret, temp, 5 + text_len);
         if (reply) {
@@ -953,6 +1164,7 @@ bool RepeaterMesh::onPeerPathRecv(mesh::Packet *packet, int sender_idx, const ui
   if (i >= 0 && i < acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
     MESH_DEBUG_PRINTLN("PATH to client, path_len=%d", (uint32_t)path_len);
     auto client = acl.getClientByIdx(i);
+    noteClientSide(client);  // ZEPHCORE: the path below is this side's
 
     // store a copy of path, for sendDirect()
     client->out_path_len = mesh::Packet::copyPath(client->out_path, path, path_len);
@@ -1046,20 +1258,19 @@ void RepeaterMesh::sendNodeDiscoverReq() {
 
 // ZEPHCORE: ours. Zephyr datastore and ZephCore members.
 RepeaterMesh::RepeaterMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms,
-         mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables)
-  : mesh::Mesh(radio, ms, rng, rtc, *new StaticPoolPacketManager(), tables),
+         mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables,
+         RepeaterShared& shared, mesh::PacketManager& mgr)
+  : mesh::Mesh(radio, ms, rng, rtc, mgr, tables),
     _board(board),
+    _shared(shared), acl(shared.acl), key_store(shared.key_store), region_map(shared.region_map),
     _cli(board, rtc, sensors, &region_map, &acl, &_prefs, this),
-    region_map(key_store), temp_map(key_store),
+    temp_map(key_store),
     discover_limiter(4, 120),
     anon_limiter(4, 180),
-    /* Failed-login rate limit: 4 wrong-password attempts per 180s. Matches
-     * anon_limiter's shape so legitimate operators don't notice; brute-force
-     * attempts hit the cap quickly and trip the LOG_WRN below. Global rate
-     * (not per-sender) — trade-off documented in CRYPTO_AUDIT_INDEX.md
-     * Phase 4 (mitigation for upstream MeshCore#2556). */
-    login_fail_limiter(4, 180),
-    telemetry(MAX_PACKET_PAYLOAD - 4) {
+    login_fail_limiter(shared.login_fail_limiter),
+    _filter(shared.filter),
+    telemetry(MAX_PACKET_PAYLOAD - 4),
+    _timesync(shared.timesync) {
 
   _store = nullptr;
   last_millis = 0;
@@ -1076,9 +1287,7 @@ RepeaterMesh::RepeaterMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::Mil
   pending_discover_until = 0;
 
 #if MAX_NEIGHBOURS > 0
-  for (int i = 0; i < MAX_NEIGHBOURS; i++) {
-    neighbours[i].clear();
-  }
+  neighbours = shared.neighbours;  // ZEPHCORE: cleared by RepeaterShared
 #endif
 
   initNodePrefs(&_prefs);
@@ -1114,17 +1323,28 @@ void RepeaterMesh::begin(RepeaterDataStore* store) {
    * begin() — the radio reads freq/bw/sf/cr through _prefs during
    * Mesh::begin() → Dispatcher::begin() → Radio::begin(). */
   mesh::Mesh::begin();
-  acl.load(_store->getFS(), self_id);
   /* last_timestamp is RAM only: every client starts at the boot clock less
    * REPLAY_BOOT_SLACK, so frames recorded before that do not run again after a
    * reboot (devdocs/lld/07-server-roles.md section 22). */
   {
     uint32_t now = getRTCClock()->getCurrentTime();
     _replay_floor = now > REPLAY_BOOT_SLACK ? now - REPLAY_BOOT_SLACK : 0;
-    for (int i = 0; i < acl.getNumClients(); i++) acl.getClientByIdx(i)->last_timestamp = _replay_floor;
   }
-  region_map.load(_store->getFS());
-  loadFilter();  // ZEPHCORE
+  if (_loads_shared) {  // ZEPHCORE: once per node, not per radio
+    acl.load(_store->getFS(), self_id);
+    for (int i = 0; i < acl.getNumClients(); i++) {
+      acl.getClientByIdx(i)->last_timestamp = _replay_floor;
+      acl.getClientByIdx(i)->last_req_timestamp = _replay_floor;
+    }
+    region_map.load(_store->getFS());
+    _filter_routine_at = futureMillis(FILTER_SAVE_MS);  // ZEPHCORE
+    loadFilter();
+    _filter_tick_at = futureMillis(FILTER_TICK_MS);
+#if IS_ENABLED(CONFIG_ZEPHCORE_PACKET_LOGGING)
+    _filter.setEventHook(filter_log_event, nullptr);
+#endif
+    filterLogTable();
+  }
 
   // establish default-scope from persisted default region (if any)
   {
@@ -1290,6 +1510,11 @@ void RepeaterMesh::formatNeighborsReply(char* reply) {
     uint32_t secs_ago = getRTCClock()->getCurrentTime() - neighbour->heard_timestamp;
     sprintf(dp, "%s:%u:%d", hex, secs_ago, neighbour->snr);
     while (*dp) dp++;
+    if (_tag_neighbour_side) {  // ZEPHCORE: forwarder role
+      *dp++ = ':';
+      *dp++ = (char)('a' + neighbour->side);
+      *dp = 0;
+    }
   }
 #endif
 
@@ -1363,6 +1588,8 @@ void RepeaterMesh::clearStats() {
   radio_driver.resetDutyCycleTimeoutRestarts();
   resetStats();
   ((SimpleMeshTables *)getTables())->resetStats();
+  _shared.twins_refused = 0;
+  _filter.clearCounters();
 }
 
 // ZEPHCORE: ours. Reply-header budget, blank lines, uplink and neighbour CLI.
@@ -1397,14 +1624,21 @@ void RepeaterMesh::handleCommand(uint32_t sender_timestamp, char* command, char*
   }
 #endif
 
-  // ZEPHCORE: `idkfa` and, once unlocked, `filter ...`; a locked `filter`
-  // falls through and is answered like any unknown command.
+  // ZEPHCORE: `filter ...` (dead-pair filter). The switch is a pref; the
+  // table is kept and grows whether it is on or off.
   {
-    bool changed = false;
-    if (_filter.command(command, reply, CLI_REMOTE_REPLY_SIZE - hdr_used, &changed)) {
-      if (changed) saveFilter();
-      return;
+    FwdFilter::Cmd res = _filter.command(command, reply, CLI_REMOTE_REPLY_SIZE - hdr_used, filterNow(),
+                                         _prefs.fwd_filter);
+    if (res == FwdFilter::CMD_ON || res == FwdFilter::CMD_OFF) {
+      uint8_t on = res == FwdFilter::CMD_ON ? 1 : 0;
+      if (_prefs.fwd_filter != on) {
+        _prefs.fwd_filter = on;
+        savePrefs();
+      }
+    } else if (res == FwdFilter::CMD_CLEARED) {
+      saveFilter();
     }
+    if (res != FwdFilter::CMD_NOT_OURS) return;
   }
 
   // ACL commands - supports BOTH formats for app compatibility:
@@ -1443,6 +1677,7 @@ void RepeaterMesh::handleCommand(uint32_t sender_timestamp, char* command, char*
           if (!dirty_contacts_expiry) dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
           ClientInfo* c = acl.getClient(pubkey, hex_len / 2);  // ZEPHCORE: a new entry starts at the floor
           if (c && c->last_timestamp < _replay_floor) c->last_timestamp = _replay_floor;
+          if (c && c->last_req_timestamp < _replay_floor) c->last_req_timestamp = _replay_floor;
           strcpy(reply, "OK");
         } else {
           strcpy(reply, "Err - invalid params");
@@ -1525,6 +1760,7 @@ void RepeaterMesh::loop() {
 #endif
 
   timeSyncTick();
+  if (_loads_shared) filterTick();  // ZEPHCORE: once per node
 
   uint32_t now = k_uptime_get();
   uptime_millis += now - last_millis;
@@ -1644,6 +1880,18 @@ uint32_t RepeaterMesh::msUntilNextMaintenance() {
   }
 #endif
 
+  /* Dead-pair filter: hourly tick, a save soon after a pair died or revived, and
+   * the next lines of a table dump. */
+  if (_loads_shared && _filter_tick_at) {
+    next = mesh::maintenanceSooner(next, mesh::maintenanceUntil(now, _filter_tick_at));
+  }
+  if (_loads_shared && _filter_save_at) {
+    next = mesh::maintenanceSooner(next, mesh::maintenanceUntil(now, _filter_save_at));
+  }
+  if (_loads_shared && _filter_dump_slot >= 0) {
+    next = mesh::maintenanceSooner(next, mesh::maintenanceUntil(now, _filter_dump_at));
+  }
+
   /* Mesh time sync evaluates at most every 15 min, and only when enabled. */
   if (_prefs.meshtimesync) {
     next = mesh::maintenanceSooner(
@@ -1657,26 +1905,21 @@ void RepeaterMesh::timeSyncTick() {
   if (!_prefs.meshtimesync) return;
   if (!_timesync.runTick(*getRTCClock())) return;
 
-  /* Step applied — wall-clock-anchored bookkeeping must move with it, or a
-   * backward step underflows the unsigned "seconds ago" math. 0 = unset
-   * sentinel. */
+  /* A forward step moves wall-clock-anchored bookkeeping with it. A backward
+   * correction is slewed (the clock never goes back), so those stamps stay.
+   * 0 = unset sentinel. */
   int64_t delta = _timesync.lastStepDelta();
+  if (delta > 0) {
 #if MAX_NEIGHBOURS > 0
-  for (int i = 0; i < MAX_NEIGHBOURS; i++) {
-    if (neighbours[i].heard_timestamp == 0) continue;
-    int64_t shifted = (int64_t)neighbours[i].heard_timestamp + delta;
-    neighbours[i].heard_timestamp = (shifted > 0) ? (uint32_t)shifted : 1;
-  }
+    for (int i = 0; i < MAX_NEIGHBOURS; i++) {
+      if (neighbours[i].heard_timestamp == 0) continue;
+      neighbours[i].heard_timestamp += (uint32_t)delta;
+    }
 #endif
-  for (int i = 0; i < acl.getNumClients(); i++) {
-    ClientInfo* c = acl.getClientByIdx(i);
-    if (c->last_activity == 0) continue;
-    int64_t shifted = (int64_t)c->last_activity + delta;
-    c->last_activity = (shifted > 0) ? (uint32_t)shifted : 1;
+    for (int i = 0; i < acl.getNumClients(); i++) {
+      ClientInfo* c = acl.getClientByIdx(i);
+      if (c->last_activity == 0) continue;
+      c->last_activity += (uint32_t)delta;
+    }
   }
-  /* A backward step would otherwise wedge these shut until wall-clock
-   * catch-up. */
-  discover_limiter.reset();
-  anon_limiter.reset();
-  login_fail_limiter.reset();
 }
