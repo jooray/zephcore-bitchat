@@ -597,11 +597,13 @@ static mesh::ZephyrMillisecondClock ms_clock;
 static mesh::ZephyrRNG zephyr_rng;
 static SimpleMeshTables mesh_tables;
 static StaticPoolPacketManager packet_mgr;
-/* A WiFi companion on a PSRAM board keeps this object (its contacts table and
- * offline queue are ~110 KB) in PSRAM, so WiFi and BLE fit in internal DRAM.
- * Safe: only the main thread touches it, never an ISR or a flash operation,
- * and the SoC boot zeroes .ext_ram.bss before any constructor runs. */
-#if IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_WIFI) && IS_ENABLED(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
+/* A WiFi or Bitchat companion on a PSRAM board keeps this object (its contacts
+ * table and offline queue are ~110 KB) in PSRAM, so WiFi or the Bitchat bridge
+ * and BLE fit in internal DRAM. Safe: only the main thread touches it, never an
+ * ISR or a flash operation, and the SoC boot zeroes .ext_ram.bss before any
+ * constructor runs. */
+#if (IS_ENABLED(CONFIG_ZEPHCORE_COMPANION_WIFI) || IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)) && \
+	IS_ENABLED(CONFIG_SOC_FAMILY_ESPRESSIF_SPIRAM)
 #define COMPANION_MESH_SECTION __attribute__((section(".ext_ram.bss.companion_mesh")))
 #else
 #define COMPANION_MESH_SECTION
