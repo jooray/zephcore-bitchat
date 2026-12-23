@@ -31,7 +31,8 @@ west build -b rak4631 zephcore --pristine -- -DEXTRA_CONF_FILE="boards/common/bi
 - The node's time matters: the apps drop announces more than 10 minutes (Android) or 2 minutes (iOS) off. Set the
   time from the MeshCore app, or keep a Bitchat phone near the node: the bridge takes its clock from a phone's
   announce (see Timestamps below).
-- The BLE name is the node name at boot (printable ASCII). Renaming takes effect after a reboot.
+- The BLE name is `ble.name` if set, else the node name, read at boot (printable ASCII). Renaming takes effect after
+  a reboot. The name shown in Bitchat is the node name, cut to 13 bytes on a character boundary.
 
 ## What was ported
 
@@ -61,17 +62,16 @@ paced message or announce), so nothing polls. Notifications are queued (8 packet
 ## Bitchat protocol baseline
 
 The behavioural spec is the fork's "Bitchat Protocol Baseline". Both bridges were last cross-checked on
-**2026-12-21** against `permissionlesstech/bitchat-android` **v2.2.0** and main at `718d26db` (2026-12-21), and
-`permissionlesstech/bitchat` (iOS) **v2.2.3** and main at `2088848b` (2026-12-20); WHITEPAPER.md last changed on
-2026-12-18 (`78c4e509`, now undated and unversioned). The previous check was 2026-11-12 (Android main `14ab73c`,
-iOS v1.8.0 `04995f6`). `BITCHAT_MAX_PUBLIC_PAYLOAD` stays **99**.
+**2026-12-24** against `permissionlesstech/bitchat-android` **v2.2.0** and main at `c6dd0845` (2026-12-23), and
+`permissionlesstech/bitchat` (iOS) **v2.2.4** and main at `ac1d3978` (2026-12-23). The previous check was 2026-12-21
+(Android main `718d26db`, iOS v2.2.3 and main `2088848b`). `BITCHAT_MAX_PUBLIC_PAYLOAD` stays **99**.
 
 | Area | Behaviour (as in the fork unless noted) |
 |------|------------------------------------------|
 | Packet version | Emits v1 (14-byte header); parses v1 and v2, skipping the v2 source route. |
 | Peer ID | First 8 bytes of SHA-256 of the noise static key, little-endian. |
 | Noise static key | Curve25519 key mapped from the node's Ed25519 identity. No Noise handshake, so no DMs. |
-| Announce TLVs | `0x01` nickname (cut to 13 bytes), `0x02` noise key, `0x03` Ed25519 key. Unknown TLVs skipped. |
+| Announce TLVs | `0x01` nickname (cut to 13 bytes on a character boundary; iOS rejects an announce that is not valid UTF-8), `0x02` noise key, `0x03` Ed25519 key. Unknown TLVs skipped. |
 | Signing | Ed25519 over the PKCS#7-padded v1 encoding with TTL 0, the signature omitted and the signature and RSR flags cleared. |
 | iOS signature check | MeshCore → Bitchat payloads are at most 99 bytes: iOS up to 2.1.1 re-compressed 100+ byte payloads before verifying. iOS 2.1.2 (#2087) verifies over the received bytes, so raising the limit is safe for current apps; it stays at 99 for phones on older iOS. Announces are at most 83 bytes. |
 | Padding | Decoding accepts trailing wire padding; the signing representation is padded. |
@@ -87,6 +87,10 @@ Found in the check of 2026-12-21 and fixed in both bridges: sync replies lacked 
 every replayed message older than 2 minutes, and the bridge replayed its messages for every sync round. The new
 future-timestamp bounds need nothing beyond what iOS already required; packet format, type values, signing and
 announce TLVs are unchanged.
+
+The check of 2026-12-24 found no protocol change. Fixed in both bridges by reading the apps' decoders: a node name
+cut inside a character made iOS reject the announce and with it every message of the bridge; bytes that are not
+valid UTF-8 are now removed from outgoing messages; a clock corrected backwards no longer mutes phone messages.
 
 ## Differences from the fork
 

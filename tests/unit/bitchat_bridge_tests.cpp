@@ -1,5 +1,6 @@
 #include "test.h"
 #include "sha256_reference.h"
+#include <helpers/UTF8Helpers.h>
 #include <helpers/bitchat/BitchatBridge.h>
 #include <monocypher.h>
 #include <cstring>
@@ -592,4 +593,94 @@ TEST(bitchat_bridge_sync_rounds, "UNIT-BITCHAT-BRIDGE-015", "REQUEST_SYNC rounds
     bad[2] = 9;
     write(phone.packet(BITCHAT_MSG_REQUEST_SYNC, 1, NOW_MS + 3000, bad, false));
     CHECK(g_link.out.size() == 2u && g_link.out[0] == expect);
+}
+
+namespace {
+bool validUtf8(const std::string& s) { return mesh::validUtf8PrefixLength(s.c_str(), s.size()) == s.size(); }
+std::string nickOf(const std::vector<uint8_t>& wire) {
+    BitchatMessage m;
+    CHECK(parse(wire, m) && m.type == BITCHAT_MSG_ANNOUNCE);
+    uint8_t len = 0;
+    const uint8_t *nick = BitchatProtocol::findTLV(m.payload, m.payloadLength, BITCHAT_TLV_NICKNAME, &len);
+    CHECK(nick != nullptr);
+    return std::string((const char *)nick, len);
+}
+}
+
+TEST(bitchat_bridge_utf8_announce, "UNIT-BITCHAT-BRIDGE-016", "The announced node name is cut on a code point: iOS ignores an announce that is not UTF-8") {
+    setup();
+    struct { const char *name, *sent; } cases[] = {
+        {"Povazska \xC5\xBDilina", "Povazska \xC5\xBDil"},
+        {"Horna Str\xC3\xA1\xC5\x88 12", "Horna Str\xC3\xA1\xC5\x88"},
+        {"Stary Hrad \xF0\x9F\x8F\xB0", "Stary Hrad "},
+        {"twelve bytes\xC5\xBE", "twelve bytes"},
+        {"Bad\xF0\x9F name", "Bad name"},
+    };
+    for (auto& c : cases) {
+        BitchatBridge bridge(g_port, g_link, g_self, c.name, BUILD_EPOCH);
+        bridge.begin();
+        bridge.onClientSubscribed();
+        g_link.out.clear();
+        bridge.loop();
+        CHECK(g_link.out.size() == 1u);
+        CHECK(nickOf(g_link.out[0]) == c.sent);
+    }
+}
+
+TEST(bitchat_bridge_utf8_nick, "UNIT-BITCHAT-BRIDGE-017", "A long phone nickname is cut on a code point before it goes to LoRa") {
+    setup();
+    Phone phone;
+    // 14 ASCII bytes and a two-byte letter across the 15-byte limit
+    auto ann = [&](const std::string& nick, uint64_t ts) {
+        std::string tlv;
+        tlv += (char)BITCHAT_TLV_NICKNAME; tlv += (char)nick.size(); tlv += nick;
+        return phone.packet(BITCHAT_MSG_ANNOUNCE, 6, ts, tlv);
+    };
+    write(ann("Frantisek Hora\xC5\x88", NOW_MS));
+    write(phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS, "ahoj"));
+    advance(4000);
+    CHECK(g_port.sent.size() == 1u);
+    CHECK(g_port.sent[0].sender == PHONE + "Frantisek Hora");
+}
+
+TEST(bitchat_bridge_utf8_out, "UNIT-BITCHAT-BRIDGE-018", "Broken UTF-8 from MeshCore is removed: iOS drops a message that does not decode") {
+    setup();
+    static BitchatMessage m;
+    // text cut inside an emoji by the sender's length limit
+    g_bridge.onMeshChannelMessage(g_bridge.getMeshChannel(), NOW_EPOCH, "bob: vidime sa \xF0\x9F\x98");
+    CHECK(g_link.out.size() == 1u && parse(g_link.out[0], m));
+    CHECK(std::string((const char *)m.payload, m.payloadLength) == "<bob> vidime sa ");
+    // a sender name longer than the 31 bytes kept, with a letter across the cut
+    g_bridge.onMeshChannelMessage(g_bridge.getMeshChannel(), NOW_EPOCH,
+                                  (std::string(30, 'n') + "\xC5\xBE: hi").c_str());
+    CHECK(g_link.out.size() == 2u && parse(g_link.out[1], m));
+    CHECK(std::string((const char *)m.payload, m.payloadLength) == "<" + std::string(30, 'n') + "> hi");
+    CHECK(verifiedBy(m, g_self.pub_key));
+    CHECK(validUtf8(std::string((const char *)m.payload, m.payloadLength)));
+}
+
+TEST(bitchat_bridge_clock_corrected, "UNIT-BITCHAT-BRIDGE-019", "A clock taken from a phone running ahead does not mute the bridge once it is corrected") {
+    setup();
+    g_port.rtc = 1000;  // no plausible time after a reset
+    const uint64_t DAY = 86400000ULL;
+    Phone phone;
+    auto wrong = phone.announce(7, NOW_MS + DAY, "ahead");
+    wrong[wrong.size() - 1] ^= 1;  // unverified, so the clock stays weak
+    write(wrong);
+    CHECK(g_bridge.getCurrentTimeMs() == NOW_MS + DAY);
+    g_bridge.onMeshChannelMessage(g_bridge.getMeshChannel(), NOW_EPOCH, "bob: early");
+    // the next verified announce is right
+    g_port.uptime += 15000;
+    write(phone.announce(7, NOW_MS + 15000, "carol"));
+    CHECK(g_bridge.getCurrentTimeMs() == NOW_MS + 15000);
+    // the phone is heard on LoRa
+    write(phone.packet(BITCHAT_MSG_MESSAGE, 7, NOW_MS + 16000, "hello"));
+    advance(4000);
+    CHECK(g_port.sent.size() == 1u && g_port.sent[0].text == "hello");
+    // and MeshCore in Bitchat, with a time the apps accept
+    g_link.out.clear();
+    g_bridge.onMeshChannelMessage(g_bridge.getMeshChannel(), NOW_EPOCH, "bob: later");
+    static BitchatMessage m;
+    CHECK(g_link.out.size() == 1u && parse(g_link.out[0], m));
+    CHECK(m.timestamp == g_bridge.getCurrentTimeMs());
 }

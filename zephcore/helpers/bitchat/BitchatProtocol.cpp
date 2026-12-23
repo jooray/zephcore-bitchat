@@ -4,6 +4,7 @@
  */
 
 #include "BitchatProtocol.h"
+#include "BitchatTextSplit.h"
 
 #include <mesh/Utils.h>
 #include <miniz_tinfl.h>
@@ -323,11 +324,12 @@ void BitchatProtocol::createAnnounce(BitchatMessage &msg, uint64_t senderId, con
 	/* Nickname is cut to 13 bytes, so the signed announce is at most 83 + 86 bytes */
 	size_t n = 0;
 	if (nickname != nullptr && nickname[0] != '\0') {
-		size_t nickLen = strlen(nickname);
-		if (nickLen > 13) nickLen = 13;
+		char nick[BITCHAT_MAX_ANNOUNCE_NICK + 1];
+		BitchatTextSplitter::copyUtf8(nick, sizeof(nick), nickname, strlen(nickname));
+		size_t nickLen = strlen(nick);
 		msg.payload[n++] = BITCHAT_TLV_NICKNAME;
 		msg.payload[n++] = (uint8_t)nickLen;
-		memcpy(&msg.payload[n], nickname, nickLen);
+		memcpy(&msg.payload[n], nick, nickLen);
 		n += nickLen;
 	}
 	if (noisePublicKey != nullptr) {

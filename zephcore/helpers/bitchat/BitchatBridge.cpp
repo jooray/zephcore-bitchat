@@ -481,10 +481,8 @@ void BitchatBridge::handleAnnounce(const BitchatMessage &msg)
 	const uint8_t *nick = BitchatProtocol::findTLV(msg.payload, msg.payloadLength, BITCHAT_TLV_NICKNAME, &len);
 	if (nick != nullptr && len > 0) {
 		char name[16];
-		size_t n = len < sizeof(name) ? len : sizeof(name) - 1;
-		memcpy(name, nick, n);
-		name[n] = '\0';
-		cachePeer(msg.getSenderId64(), name);
+		BitchatTextSplitter::copyUtf8(name, sizeof(name), (const char *)nick, len);
+		if (name[0] != '\0') cachePeer(msg.getSenderId64(), name);
 	}
 	/* Only an announce heard directly (TTL still at the apps' maximum) is fresh enough for the clock */
 	if (msg.ttl == DEFAULT_TTL) {
@@ -770,10 +768,7 @@ void BitchatBridge::onMeshChannelMessage(const mesh::GroupChannel &channel, uint
 	const char *body = text;
 	const char *colon = strchr(text, ':');
 	if (colon != nullptr && colon > text) {
-		size_t n = (size_t)(colon - text);
-		if (n >= sizeof(sender)) n = sizeof(sender) - 1;
-		memcpy(sender, text, n);
-		sender[n] = '\0';
+		BitchatTextSplitter::copyUtf8(sender, sizeof(sender), text, (size_t)(colon - text));
 		body = colon + 1;
 		while (*body == ' ') body++;
 	} else {
@@ -863,7 +858,9 @@ void BitchatBridge::enqueueOutbound(const char *sender, const char *text)
 		return;
 	}
 	for (size_t i = 0; i < chunks; i++) {
-		splitter.next(_txQueue[(_txHead + _txCount) % BITCHAT_TX_QUEUE_SIZE]);
+		char *slot = _txQueue[(_txHead + _txCount) % BITCHAT_TX_QUEUE_SIZE];
+		splitter.next(slot);
+		BitchatTextSplitter::dropInvalidUtf8(slot);
 		_txCount++;
 	}
 	processOutboundQueue();
@@ -959,6 +956,10 @@ void BitchatBridge::adoptTime(uint64_t packetTimestamp, bool verified)
 {
 	_timeOffset = (int64_t)packetTimestamp - (int64_t)_port.uptimeMs();
 	if (!_timeSynced) _bootTimestamp = packetTimestamp;
+	/* Both limits were taken from the clock now being corrected. Left ahead of it they would
+	 * drop every phone message and send every outgoing one with a time in the future. */
+	if (_bootTimestamp > packetTimestamp) _bootTimestamp = packetTimestamp;
+	if (_lastTxTimestamp > packetTimestamp) _lastTxTimestamp = packetTimestamp;
 	_timeSynced = true;
 	_timeSyncVerified = verified;
 

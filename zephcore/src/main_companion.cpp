@@ -1004,7 +1004,8 @@ static void bt_ready(int err)
 #endif
 #endif
 #if IS_ENABLED(CONFIG_ZEPHCORE_BITCHAT)
-	bitchat_ble_start(companion_mesh.prefs.node_name);
+	bitchat_ble_start(companion_mesh.prefs.ble_name[0] ? companion_mesh.prefs.ble_name
+						   : companion_mesh.prefs.node_name);
 #endif
 }
 #endif /* CONFIG_BT */
