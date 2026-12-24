@@ -5,7 +5,7 @@ Bluetooth LE. A Bitchat user posting in the public chat next to the node is hear
 and `#mesh` messages show up in Bitchat. It is a port of the bridge in the Arduino fork
 [MeshCore-BitChat](https://github.com/jooray/MeshCore-BitChat) (`src/helpers/bitchat/`) to ZephCore.
 
-Status: **builds for all 35 release boards, passes host tests (346/346 + ASan), and verified on Heltec WSL3
+Status: **builds for all 35 release boards, passes host tests (350/350 + ASan), and verified on Heltec WSL3
 (ESP32-S3) hardware.** See [Verification](#verification). Merging, building and releasing are in
 [MAINTAINING-BITCHAT.md](MAINTAINING-BITCHAT.md).
 
@@ -126,12 +126,12 @@ valid UTF-8 are now removed from outgoing messages; a clock corrected backwards 
 ## Memory
 
 Static RAM and flash from the release build reports (`west build`, companion role with `bitchat.conf`: SMP,
-settings/NVS and the WiFi companion are left out to save RAM and flash), v0.10 on ZephCore 1.19.1:
+settings/NVS and the WiFi companion are left out to save RAM and flash), v0.11 on ZephCore 1.19.1:
 
 | Board | Flash | RAM / DRAM |
 |---|---|---|
-| rak4631 (nRF52840) | 402,992 B (57.9% of 680 KB) | 249,484 B (95.2% of 256 KB) |
-| wio_tracker_l1 (nRF52840, display UI) | 466,140 B (67.3% of 676 KB) | 259,468 B (99.0% of 256 KB, 2.6 KB free) |
+| rak4631 (nRF52840) | 403,168 B (57.9% of 680 KB) | 249,484 B (95.2% of 256 KB) |
+| wio_tracker_l1 (nRF52840, display UI) | 466,332 B (67.4% of 676 KB) | 259,468 B (99.0% of 256 KB, 2.6 KB free) |
 | heltec_wifi_lora32_v3 (ESP32-S3, no PSRAM) | 586,572 B app (14.8% of its slot) | DRAM 315,864 B (83.0%) |
 | heltec_wireless_tracker_v2 (ESP32-S3, no PSRAM, native USB) | 654,252 B app (16.5% of its slot) | DRAM 380,288 B (99.9%, 384 B free) |
 | heltec_wifi_lora32_v4 (ESP32-S3, PSRAM) | 653,676 B app (8.0% of its slot) | DRAM 259,256 B (68.1%) |
@@ -150,7 +150,7 @@ drops SMP/bonding/settings (`CONFIG_BT_SMP=n`, `CONFIG_SETTINGS=n`) and trims ex
 
 ## Verification
 
-- **Host tests** (`python3 tests/run.py run` and `python3 tests/run.py run --sanitize`): 346/346 cases passing
+- **Host tests** (`python3 tests/run.py run` and `python3 tests/run.py run --sanitize`): 350/350 cases passing
   (including the Bitchat cases `UNIT-BITCHAT-*`). They cover the fork's split and clock-policy tests, v1/v2 decode (including v2 4-byte
   compressed sizes) and encode against hand-written bytes, the signing preimage, a signed announce checked the way the
   apps check it (peer ID from the noise key, signature by the announced key), raw and zlib inflate with fixed and
